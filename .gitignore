@@ -1,0 +1,4 @@
+/target
+.crewdeck/
+.mcp.json
+.agents/mcp_config.json

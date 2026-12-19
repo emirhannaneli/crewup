@@ -1,0 +1,10 @@
+lead = "claude"
+budget = 30
+port = 7788
+run_timeout_min = 15
+max_parallel = 3
+permission = "workspace"
+shell_allow = [
+    "git",
+    "cargo",
+]
