@@ -27,15 +27,17 @@ pub struct Admin {
 pub fn mcp_router(
     store: Arc<Store>,
     root: &std::path::Path,
+    crew: &[&'static str],
     token: &str,
     ct: &CancellationToken,
 ) -> Router {
     let root = Arc::new(root.to_path_buf());
+    let crew = Arc::new(crew.to_vec());
     let mut r = Router::new();
     for a in AGENTS {
-        let (s, root) = (store.clone(), root.clone());
+        let (s, root, crew) = (store.clone(), root.clone(), crew.clone());
         let svc: StreamableHttpService<Bridge, LocalSessionManager> = StreamableHttpService::new(
-            move || Ok(Bridge::new(a, s.clone(), root.clone())),
+            move || Ok(Bridge::new(a, s.clone(), root.clone(), crew.clone())),
             Default::default(),
             StreamableHttpServerConfig::default()
                 .with_sse_keep_alive(None)

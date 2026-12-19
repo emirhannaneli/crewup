@@ -39,8 +39,12 @@ impl Provider for Agy {
 
     async fn run(&self, r: RunRequest) -> Result<RunOutcome> {
         self.install_mcp(&r.project, &r.mcp_url)?;
-        let model =
-            std::env::var("CREWUP_AGY_MODEL").unwrap_or_else(|_| "gemini-4-neon-medium".into());
+        // `[models] agy` in crewup.toml, then the older CREWUP_AGY_MODEL variable, then the default.
+        let model = r
+            .model
+            .clone()
+            .or_else(|| std::env::var("CREWUP_AGY_MODEL").ok())
+            .unwrap_or_else(|| "gemini-4-neon-medium".into());
         let mut c = Command::new("agy");
         c.current_dir(&r.project)
             .arg("-p")

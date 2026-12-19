@@ -95,7 +95,16 @@ shell_allow = ["git", "cargo"]  # Shell commands allowed at "workspace+shell"
 mcp_servers = []             # Your own MCP servers agents may use without approval, e.g. ["github", "context7"]
 user_settings = false        # Claude: load user settings, so user plugins and their skills/MCP servers are available
 log_keep_days = 14           # Delete run logs in .crewup/runs/ older than this when crew starts; 0 keeps them
+agents = ["claude", "codex", "agy"]  # Agents taking part; leave one out to run without it (the lead must be listed)
+
+[models]                     # Optional model per agent; an agent without an entry uses its CLI's default
+# claude = "opus"
+# codex = "gpt-5.5"
+# agy = "gemini-4-neon-medium"
 ```
+
+An agent left out of `agents` is never woken, cannot receive messages or tasks, and is hidden in the TUI. An agent whose CLI is
+not installed is marked as degraded with the reason "not installed" when crew starts.
 
 ### Skills and MCP servers
 
@@ -119,7 +128,7 @@ Permission levels:
   it runs in the `workspace-write` sandbox, which allows any shell command inside the project directory.
 - `--yolo`: skips all permission checks. Use it only in a disposable environment.
 
-Set `CREWUP_AGY_MODEL` to change the model Antigravity uses.
+Antigravity's model comes from `[models] agy`, then the older `CREWUP_AGY_MODEL` variable, then `gemini-4-neon-medium`.
 
 `crew init` writes per-agent MCP URLs containing a secret token to `.mcp.json` and `.agents/mcp_config.json` and adds them to
 `.gitignore`; do not commit them. For Codex it offers to add the bridge to `~/.codex/config.toml`.

@@ -331,6 +331,20 @@ async fn run_usage_is_recorded_per_agent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn agents_outside_the_crew_do_not_keep_the_topic_open() {
+    // Only claude is in the crew; a message to codex must not keep the loop waiting for it.
+    let (d, st, ct) = setup(
+        |st| vec![fake("claude", st, 5, Arc::new(|_, _, _| true))],
+        Config::default(),
+    );
+    let t = d.ask("x", None, None).unwrap();
+    st.post(t, "you", "codex", "hello?").unwrap();
+    until(|| st.topic(t).unwrap().unwrap().status == TopicStatus::WaitingHuman).await;
+    assert!(d.ask("y", Some("codex"), None).is_err());
+    ct.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn silent_runs_send_topic_to_human() {
     let (d, st, ct) = setup(
         |st| vec![fake("claude", st, 5, Arc::new(|_, _, _| true))],

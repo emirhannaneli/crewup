@@ -419,7 +419,7 @@ impl App {
         for (i, p) in self.text.split('\n').enumerate() {
             let mut segs: Vec<Span<'static>> = vec![];
             let (mention, rest) = match p.strip_prefix('@').and_then(|r| r.split_once(' ')) {
-                Some((a, rest)) if AGENTS.contains(&a) => (Some(a), rest),
+                Some((a, rest)) if self.crew.contains(&a) => (Some(a), rest),
                 _ => (None, p),
             };
             if let Some(a) = mention {
@@ -554,7 +554,7 @@ impl App {
             Rect::new(inner.x, y, inner.width, 1),
         );
         y += 2;
-        let lead = AGENTS[self.lead];
+        let lead = self.crew[self.lead];
         let mut hints = Bar::new();
         hints
             .chip("Enter", "send", key(KeyCode::Enter))
@@ -779,7 +779,7 @@ impl App {
             let to = if self.to == 0 {
                 "all"
             } else {
-                AGENTS[self.to - 1]
+                self.crew[self.to - 1]
             };
             let mut bar = Bar::new();
             bar.chip("Enter", "send", key(KeyCode::Enter))

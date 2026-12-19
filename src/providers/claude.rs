@@ -50,6 +50,9 @@ impl Provider for Claude {
         if r.mcp_servers.is_empty() {
             c.arg("--strict-mcp-config");
         }
+        if let Some(m) = &r.model {
+            c.args(["--model", m]);
+        }
         // User-level permissions and hooks, such as those that rewrite commands, can conflict with the allowlist,
         // so user settings (and with them user plugins) load only when the user opts in.
         c.args([
@@ -130,6 +133,7 @@ mod tests {
             shell_allow: vec!["git".into()],
             mcp_servers: mcp_servers.iter().map(|s| s.to_string()).collect(),
             user_settings: false,
+            model: None,
             mcp_url: String::new(),
             log: PathBuf::new(),
             cancel: CancellationToken::new(),

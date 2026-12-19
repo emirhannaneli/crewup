@@ -170,10 +170,7 @@ impl Dispatcher {
             let mut any_wakeable = false;
             let mut spawned = 0;
             for a in AGENTS {
-                if agents
-                    .iter()
-                    .any(|r| r.id == a && r.status == AgentStatus::Degraded)
-                {
+                if !self.can_wake(a, &agents) {
                     continue;
                 }
                 let (n, upto) = self.store.pending(a, t.id)?;
@@ -197,19 +194,23 @@ impl Dispatcher {
         Ok(())
     }
 
+    /// An agent can be woken if it is in this crew (has a provider) and is not degraded.
+    fn can_wake(&self, agent: &str, agents: &[crate::store::AgentRow]) -> bool {
+        self.providers.contains_key(agent)
+            && !agents
+                .iter()
+                .any(|r| r.id == agent && r.status == AgentStatus::Degraded)
+    }
+
     /// If the topic is still open and no one can wake up, nudge the lead once, then ask the user.
     fn idle(&self, topic: i64, lead: &str, agents: &[crate::store::AgentRow]) -> Result<()> {
-        let lead_ok = agents
-            .iter()
-            .any(|r| r.id == lead && r.status != AgentStatus::Degraded);
-        if lead_ok && !self.store.idle_nudged(topic)? {
+        if self.can_wake(lead, agents) && !self.store.idle_nudged(topic)? {
             self.store.post(topic, "system", lead, "No one is working and the topic is still open. Call topic_done if the work is complete, or assign tasks if more work is needed. If the user needs to decide, call ask_human.")?;
             self.store.set_idle_nudged(topic, true)?;
         } else {
-            let wakeable: Vec<&str> = agents
-                .iter()
-                .filter(|r| r.status != AgentStatus::Degraded)
-                .map(|r| r.id.as_str())
+            let wakeable: Vec<&str> = AGENTS
+                .into_iter()
+                .filter(|a| self.can_wake(a, agents))
                 .collect();
             if self.store.park_if_idle(topic, &wakeable)? {
                 self.note(topic, "The loop stopped because there are no agents left to wake. Send a message to give the team direction.")?;
@@ -260,6 +261,7 @@ impl Dispatcher {
                 shell_allow: me.cfg.shell_allow.clone(),
                 mcp_servers: me.cfg.mcp_servers.clone(),
                 user_settings: me.cfg.user_settings,
+                model: me.cfg.models.get(&agent).cloned(),
                 mcp_url: me.mcp_urls.get(&agent).cloned().unwrap_or_default(),
                 log,
                 cancel,

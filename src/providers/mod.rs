@@ -37,6 +37,8 @@ pub struct RunRequest {
     pub mcp_servers: Vec<String>,
     /// Claude only: load user settings (plugins, their skills and MCP servers).
     pub user_settings: bool,
+    /// Model from `[models]` in crewup.toml; None uses the CLI's default.
+    pub model: Option<String>,
     pub mcp_url: String,
     pub log: PathBuf,
     pub cancel: CancellationToken,
@@ -254,11 +256,15 @@ pub fn json_lines(s: &str) -> impl Iterator<Item = serde_json::Value> + '_ {
 }
 
 /// Merge an `mcpServers.crewup` entry into a JSON file, preserving all other keys.
+/// The file is left untouched when it already holds this entry, so per-run calls do not rewrite it.
 pub fn merge_mcp_json(path: &Path, entry: serde_json::Value) -> Result<()> {
     let mut v: serde_json::Value = match std::fs::read_to_string(path) {
         Ok(s) if !s.trim().is_empty() => serde_json::from_str(&s)?,
         _ => serde_json::json!({}),
     };
+    if v["mcpServers"]["crewup"] == entry {
+        return Ok(());
+    }
     v.as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("{} is not a JSON object", path.display()))?
         .entry("mcpServers")
@@ -344,6 +350,34 @@ mod tests {
         );
         let _ = b.kill();
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn merge_mcp_json_keeps_other_keys_and_skips_unchanged_files() {
+        let dir = std::env::temp_dir().join(format!("crewup-merge-{}", std::process::id()));
+        let f = dir.join("mcp.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&f, r#"{"mcpServers":{"github":{"url":"g"}},"x":1}"#).unwrap();
+        let entry = serde_json::json!({"url": "http://bridge"});
+        merge_mcp_json(&f, entry.clone()).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["crewup"], entry);
+        assert_eq!(
+            (v["mcpServers"]["github"]["url"].as_str(), v["x"].as_i64()),
+            (Some("g"), Some(1))
+        );
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        merge_mcp_json(&f, entry).unwrap();
+        let mtime = std::fs::metadata(&f).unwrap().modified().unwrap();
+        assert_eq!(mtime, old, "an unchanged file must not be rewritten");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

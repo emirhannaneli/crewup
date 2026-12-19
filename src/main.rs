@@ -316,7 +316,8 @@ async fn up(proj: Project, headless: bool, yolo: bool, start: tui::Start) -> Res
             o => bail!("crewup.toml: invalid permission '{o}' (full requires --yolo)"),
         }
     };
-    if perms != providers::Permissions::Full {
+    let crew = proj.cfg.crew();
+    if perms != providers::Permissions::Full && crew.contains(&"codex") {
         eprintln!(
             "Warning: Codex does not support command allowlists. At the {:?} permission level, it uses the workspace-write sandbox, which allows shell commands to run in the project directory.",
             perms
@@ -332,7 +333,10 @@ async fn up(proj: Project, headless: bool, yolo: bool, start: tui::Start) -> Res
         proj.cfg.clone(),
         proj.root.clone(),
         perms.clone(),
-        providers::all(),
+        providers::all()
+            .into_iter()
+            .filter(|p| crew.contains(&p.id()))
+            .collect(),
         urls,
     );
     if let tui::Start::Job(t) = start {
@@ -342,13 +346,13 @@ async fn up(proj: Project, headless: bool, yolo: bool, start: tui::Start) -> Res
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", proj.cfg.port))
         .await
         .map_err(|e| anyhow::anyhow!("could not listen on 127.0.0.1:{}: {e}", proj.cfg.port))?;
-    let app = server::mcp_router(st, &proj.root, &token, &shutdown).merge(server::admin_router(
-        server::Admin {
+    let app = server::mcp_router(st, &proj.root, &crew, &token, &shutdown).merge(
+        server::admin_router(server::Admin {
             disp: disp.clone(),
             token,
             shutdown: shutdown.clone(),
-        },
-    ));
+        }),
+    );
     let sd = shutdown.clone();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app)

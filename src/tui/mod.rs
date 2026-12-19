@@ -126,6 +126,8 @@ struct App {
     text: String,
     /// Composer cursor, in bytes from the end of `text`, so replacing the text leaves it at the end.
     tail: usize,
+    /// Agents enabled in crewup.toml; `lead` and `to` index into it.
+    crew: Vec<&'static str>,
     lead: usize,
     budget: usize,
     /// Message recipient in a job: 0 = all, then the agents.
@@ -160,7 +162,8 @@ struct App {
 impl App {
     fn new(proj: Project, yolo: bool) -> Result<Self> {
         let store = Store::open(&proj.db())?;
-        let lead = AGENTS.iter().position(|a| *a == proj.cfg.lead).unwrap_or(0);
+        let crew = proj.cfg.crew();
+        let lead = crew.iter().position(|a| *a == proj.cfg.lead).unwrap_or(0);
         let budget = BUDGETS
             .iter()
             .position(|b| *b == proj.cfg.budget)
@@ -173,6 +176,7 @@ impl App {
             back: View::Home,
             text: String::new(),
             tail: 0,
+            crew,
             lead,
             budget,
             to: 0,
@@ -300,6 +304,7 @@ impl App {
             }
         }
         self.agents = self.store.agents()?;
+        self.agents.retain(|a| self.crew.contains(&a.id.as_str()));
         let nq = self.job().map_or(0, |t| self.open_questions(t.id).len());
         self.q_tab = self.q_tab.min(nq.saturating_sub(1));
         Ok(())

@@ -1,7 +1,7 @@
 //! Phase 0 probe using two consecutive runs of a provider's real CLI.
 //! Success requires word recall on the second run, bridge tool calls, working Git commands and a captured session ID.
 use crate::providers::{self, Permissions, RunRequest};
-use crate::store::Store;
+use crate::store::{AGENTS, Store};
 use anyhow::{Result, anyhow, bail};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ pub async fn run(name: &str, yolo: bool) -> Result<()> {
     let store = Arc::new(Store::open(&dir.join("probe.db"))?);
     let topic = store.create_topic("probe", name, 10)?;
     let ct = CancellationToken::new();
-    let app = crate::server::mcp_router(store.clone(), &dir, "probe", &ct);
+    let app = crate::server::mcp_router(store.clone(), &dir, &AGENTS, "probe", &ct);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/mcp/probe/{name}", listener.local_addr()?);
     let c2 = ct.clone();
@@ -56,6 +56,7 @@ pub async fn run(name: &str, yolo: bool) -> Result<()> {
         shell_allow: vec!["git".into()],
         mcp_servers: extra.mcp_servers.clone(),
         user_settings: extra.user_settings,
+        model: extra.models.get(name).cloned(),
         mcp_url: url.clone(),
         log: dir.join(format!("run{n}.log")),
         cancel: ct.clone(),

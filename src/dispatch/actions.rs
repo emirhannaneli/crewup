@@ -58,6 +58,11 @@ impl Dispatcher {
     }
     pub fn ask(&self, text: &str, lead: Option<&str>, budget: Option<i64>) -> Result<i64> {
         let lead = lead.unwrap_or(&self.cfg.lead);
+        if !self.providers.contains_key(lead) {
+            anyhow::bail!(
+                "the lead {lead} is not in this crew; add it to `agents` in crewup.toml or pick another lead"
+            );
+        }
         if self.missing().iter().any(|m| m == lead) {
             anyhow::bail!(
                 "the lead {lead} is not installed; install it or pick another lead with --lead"

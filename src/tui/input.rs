@@ -185,7 +185,7 @@ impl App {
         }
         let ids = self.home_ids();
         match code {
-            KeyCode::Tab => self.lead = (self.lead + 1) % AGENTS.len(),
+            KeyCode::Tab => self.lead = (self.lead + 1) % self.crew.len(),
             KeyCode::BackTab => self.budget = (self.budget + 1) % BUDGETS.len(),
             KeyCode::Down if self.text.is_empty() && !ids.is_empty() => {
                 self.home_sel = Some(self.home_sel.map_or(0, |i| (i + 1).min(ids.len() - 1)));
@@ -206,7 +206,7 @@ impl App {
                 } else {
                     let body = json!({
                         "text": self.text.trim(),
-                        "lead": AGENTS[self.lead],
+                        "lead": self.crew[self.lead],
                         "budget": BUDGETS[self.budget],
                     });
                     if let Some(v) = self.admin("ask", body).await {
@@ -240,7 +240,7 @@ impl App {
             KeyCode::Down => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::PageUp => self.scroll += 10,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
-            KeyCode::Tab => self.to = (self.to + 1) % (AGENTS.len() + 1),
+            KeyCode::Tab => self.to = (self.to + 1) % (self.crew.len() + 1),
             KeyCode::Esc => {
                 if !self.text.is_empty() {
                     self.clear_text();
@@ -270,12 +270,12 @@ impl App {
             return self.run_command(cmd).await;
         }
         let (to, body) = match text.strip_prefix('@').and_then(|r| r.split_once(' ')) {
-            Some((a, b)) if AGENTS.contains(&a) => (a.to_string(), b.trim().to_string()),
+            Some((a, b)) if self.crew.contains(&a) => (a.to_string(), b.trim().to_string()),
             _ => (
                 if self.to == 0 {
                     "all"
                 } else {
-                    AGENTS[self.to - 1]
+                    self.crew[self.to - 1]
                 }
                 .to_string(),
                 text.clone(),

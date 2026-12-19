@@ -1,5 +1,7 @@
+use crate::store::AGENTS;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -21,10 +23,43 @@ pub struct Config {
     pub user_settings: bool,
     /// Run logs in `.crewup/runs/` older than this many days are deleted when crew starts; 0 keeps them forever.
     pub log_keep_days: u64,
+    /// Agents taking part in this project, a subset of claude, codex and agy.
+    pub agents: Vec<String>,
+    /// Model per agent, e.g. `agy = "gemini-4-neon-medium"`; an agent without an entry uses its CLI's default.
+    /// Kept last: TOML needs tables after plain values.
+    pub models: BTreeMap<String, String>,
 }
 impl Config {
-    /// Server names end up in CLI flags and permission rules, so keep them to a safe alphabet.
+    /// The enabled agents in canonical order, as the static names the rest of crewup uses.
+    pub fn crew(&self) -> Vec<&'static str> {
+        AGENTS
+            .into_iter()
+            .filter(|a| self.agents.iter().any(|x| x == a))
+            .collect()
+    }
     fn validate(&self) -> Result<()> {
+        for a in self.agents.iter().chain(self.models.keys()) {
+            if !AGENTS.contains(&a.as_str()) {
+                anyhow::bail!("unknown agent '{a}' (known agents: {})", AGENTS.join(", "));
+            }
+        }
+        if !self.crew().contains(&self.lead.as_str()) {
+            anyhow::bail!(
+                "lead '{}' is not one of the enabled agents ({})",
+                self.lead,
+                self.crew().join(", ")
+            );
+        }
+        // Model names end up in CLI flags and config overrides.
+        if let Some((a, m)) = self.models.iter().find(|(_, m)| {
+            m.is_empty()
+                || !m
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c))
+        }) {
+            anyhow::bail!("invalid model for {a}: '{m}'");
+        }
+        // Server names end up in CLI flags and permission rules, so keep them to a safe alphabet.
         for s in &self.mcp_servers {
             if s.is_empty()
                 || s == "crewup"
@@ -53,6 +88,8 @@ impl Default for Config {
             mcp_servers: Vec::new(),
             user_settings: false,
             log_keep_days: 14,
+            agents: AGENTS.iter().map(|a| a.to_string()).collect(),
+            models: BTreeMap::new(),
         }
     }
 }
@@ -142,5 +179,29 @@ mod tests {
     fn old_config_files_still_load() {
         let c: Config = toml::from_str("lead = \"codex\"\nshell_allow = [\"git\"]").unwrap();
         assert!(c.mcp_servers.is_empty() && !c.user_settings);
+        assert_eq!(c.crew(), AGENTS);
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn agents_and_models_are_validated() {
+        let c: Config = toml::from_str(
+            "agents = [\"agy\", \"claude\"]\n[models]\nagy = \"gemini-4-neon-medium\"\nclaude = \"opus\"",
+        )
+        .unwrap();
+        assert!(c.validate().is_ok());
+        assert_eq!(c.crew(), ["claude", "agy"], "canonical order");
+        let bad = |s: &str| toml::from_str::<Config>(s).unwrap().validate().is_err();
+        assert!(bad("agents = [\"claude\", \"gpt\"]"));
+        assert!(bad("agents = [\"codex\"]"), "the lead must be enabled");
+        assert!(bad("[models]\ngpt = \"x\""));
+        assert!(bad("[models]\nagy = \"x y\""));
+    }
+
+    #[test]
+    fn default_config_round_trips_through_toml() {
+        let s = toml::to_string_pretty(&Config::default()).unwrap();
+        let c: Config = toml::from_str(&s).unwrap();
+        assert_eq!(c.crew(), AGENTS);
     }
 }

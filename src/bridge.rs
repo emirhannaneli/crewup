@@ -1,5 +1,5 @@
 //! The MCP bridge identifies the caller by URL (/mcp/<token>/<agent>).
-use crate::store::{AGENTS, Store, normalize_lock_path};
+use crate::store::{Store, normalize_lock_path};
 use rmcp::{
     ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -16,16 +16,34 @@ pub struct Bridge {
     store: Arc<Store>,
     /// Project root, used to make lock paths project-relative.
     root: Arc<PathBuf>,
+    /// Agents enabled in crewup.toml; messages and tasks can only go to them.
+    crew: Arc<Vec<&'static str>>,
     tool_router: ToolRouter<Self>,
 }
 
 impl Bridge {
-    pub fn new(agent: &str, store: Arc<Store>, root: Arc<PathBuf>) -> Self {
+    pub fn new(
+        agent: &str,
+        store: Arc<Store>,
+        root: Arc<PathBuf>,
+        crew: Arc<Vec<&'static str>>,
+    ) -> Self {
         Self {
             agent: agent.into(),
             store,
             root,
+            crew,
             tool_router: Self::tool_router(),
+        }
+    }
+    fn check_member(&self, a: &str) -> Result<(), String> {
+        if self.crew.contains(&a) {
+            Ok(())
+        } else {
+            Err(format!(
+                "'{a}' is not in this crew (agents: {})",
+                self.crew.join(", ")
+            ))
         }
     }
     fn lock_paths(&self, paths: &[String]) -> Result<Vec<String>, String> {
@@ -122,18 +140,16 @@ impl Bridge {
     )]
     fn post(&self, Parameters(p): Parameters<Post>) -> Result<String, String> {
         let to = p.to.unwrap_or_else(|| "all".into());
-        if to != "all" && to != "human" && !AGENTS.contains(&to.as_str()) {
-            return Err(format!("unknown recipient: {to}"));
+        if to != "all" && to != "human" {
+            self.check_member(&to)?;
         }
         let id = e(self.store.post(p.topic, &self.agent, &to, &p.body))?;
         Ok(format!("posted message {id}"))
     }
     #[tool(description = "Create a task and wake the assigned agent, if any.")]
     fn task_create(&self, Parameters(p): Parameters<TaskCreate>) -> Result<String, String> {
-        if let Some(a) = &p.assignee
-            && !AGENTS.contains(&a.as_str())
-        {
-            return Err(format!("unknown agent: {a}"));
+        if let Some(a) = &p.assignee {
+            self.check_member(a)?;
         }
         let id = e(self.store.task_create(
             p.topic,

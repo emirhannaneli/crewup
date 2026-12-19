@@ -36,6 +36,10 @@ impl Provider for Codex {
             "approval_policy=\"never\"",
         ]);
         c.args(["-c", &format!("mcp_servers.crewup.url=\"{}\"", r.mcp_url)]);
+        // A config override, like the sandbox, because it works for both `exec` and `exec resume`.
+        if let Some(m) = &r.model {
+            c.args(["-c", &format!("model=\"{m}\"")]);
+        }
         // approval_policy=never rejects MCP calls that need approval. Preapprove the bridge and the user's own servers
         // listed in `mcp_servers`; those must already be defined in ~/.codex/config.toml.
         for s in std::iter::once("crewup").chain(r.mcp_servers.iter().map(String::as_str)) {
