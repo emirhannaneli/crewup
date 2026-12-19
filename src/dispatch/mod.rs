@@ -253,8 +253,8 @@ impl Dispatcher {
             let why = note.unwrap_or_else(|| "unknown error".into());
             self.note(topic, &format!("{agent} run failed: {why}"))?;
             if failures >= 2 {
-                self.store.set_agent_status(agent, AgentStatus::Degraded)?;
-                self.note(topic, &format!("{agent} failed {failures} times in a row. Its status is now 'degraded' and it will no longer be nudged."))?;
+                self.store.degrade_agent(agent, &why)?;
+                self.note(topic, &format!("{agent} failed {failures} times in a row. Its status is now 'degraded' and it will no longer be nudged. Last error: {why}"))?;
                 return Ok(());
             }
         } else {

@@ -2,16 +2,24 @@ use super::*;
 
 pub struct Agy;
 
-/// Check stderr for denials because agy exits with code 0 even when a call is denied.
-fn denial(stderr: &str) -> Option<String> {
+/// Count denied tool calls. agy exits with code 0 and status SUCCESS even when a call is denied;
+/// newer versions list them in `denied_actions`, older ones only print a line to stderr.
+fn denials(v: &serde_json::Value, stderr: &str) -> Option<usize> {
+    if let Some(n) = v["denied_actions"]
+        .as_array()
+        .map(Vec::len)
+        .filter(|&n| n > 0)
+    {
+        return Some(n);
+    }
     stderr
         .lines()
-        .find(|l| {
+        .any(|l| {
             let l = l.to_lowercase();
             (l.contains("denied") || l.contains("rejected") || l.contains("declined"))
                 && (l.contains("permission") || l.contains("tool") || l.contains("approval"))
         })
-        .map(|l| l.trim().to_string())
+        .then_some(1)
 }
 
 #[async_trait]
@@ -68,19 +76,43 @@ impl Provider for Agy {
         let e = exec(c, &r.log, r.timeout + Duration::from_secs(10), &r.cancel).await?;
         let v: serde_json::Value = serde_json::from_str(e.stdout.trim()).unwrap_or_default();
         let ok_status = v["status"].as_str() == Some("SUCCESS");
-        let mut note = interruption(&e)
-            .or_else(|| denial(&e.stderr).map(|d| format!("permission denied: {d}")));
+        let mut note = interruption(&e);
         if note.is_none() && (e.exit != 0 || !ok_status) {
             note = Some(format!("exit code {}, status {}", e.exit, v["status"]));
+        }
+        let success = note.is_none();
+        // A denied tool call is a permission gap, not an agent failure; counting it as one would
+        // degrade agy whenever it tries a command outside `shell_allow`. Report it like claude does.
+        if success {
+            note = denials(&v, &e.stderr).map(|n| {
+                format!("Tool calls denied due to insufficient permissions: {n}. You can grant more permissions in crewup.toml.")
+            });
         }
         Ok(RunOutcome {
             session: v["conversation_id"]
                 .as_str()
                 .map(str::to_string)
                 .or(r.session),
-            success: note.is_none(),
+            success,
             exit: e.exit,
             note,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denied_actions_are_counted_from_json_then_stderr() {
+        let v = serde_json::json!({"status": "SUCCESS", "denied_actions": [{"action": "command"}, {"action": "command"}]});
+        assert_eq!(denials(&v, ""), Some(2));
+        let err = "jetski: no output produced — a tool required the \"command\" permission that headless mode cannot prompt for, so it was auto-denied.";
+        assert_eq!(denials(&serde_json::json!({}), err), Some(1));
+        assert_eq!(
+            denials(&serde_json::json!({"denied_actions": []}), "all good"),
+            None
+        );
     }
 }

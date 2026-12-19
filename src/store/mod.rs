@@ -55,7 +55,7 @@ string_enum! {
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY, provider TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'idle',
-  failures INTEGER NOT NULL DEFAULT 0, nomsg INTEGER NOT NULL DEFAULT 0);
+  failures INTEGER NOT NULL DEFAULT 0, nomsg INTEGER NOT NULL DEFAULT 0, reason TEXT);
 CREATE TABLE IF NOT EXISTS topics(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, lead TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'open', budget INTEGER NOT NULL, spent INTEGER NOT NULL DEFAULT 0,
   idle_nudged INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT (unixepoch()));
@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, topic 
   question INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS messages_topic ON messages(topic, id);
 CREATE TABLE IF NOT EXISTS reads(agent TEXT NOT NULL, topic INTEGER NOT NULL, last_read INTEGER NOT NULL DEFAULT 0,
-  nudged INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(agent, topic));
+  nudged INTEGER NOT NULL DEFAULT 0, nomsg INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(agent, topic));
 CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, topic INTEGER NOT NULL, title TEXT NOT NULL,
   detail TEXT NOT NULL DEFAULT '', creator TEXT NOT NULL, owner TEXT, status TEXT NOT NULL DEFAULT 'open');
 CREATE TABLE IF NOT EXISTS locks(path TEXT PRIMARY KEY, topic INTEGER NOT NULL, owner TEXT NOT NULL,
@@ -115,6 +115,8 @@ pub struct Lock {
 #[derive(Serialize, Clone, Debug)]
 pub struct TopicSnapshot {
     pub topic: Topic,
+    /// Older messages left out; pass `since: 0` to get them.
+    pub earlier: i64,
     pub messages: Vec<Msg>,
     pub tasks: Vec<Task>,
     pub locks: Vec<Lock>,
@@ -124,6 +126,8 @@ pub struct AgentRow {
     pub id: String,
     pub status: AgentStatus,
     pub failures: i64,
+    /// Last error that degraded the agent; cleared when the agent is reset.
+    pub reason: Option<String>,
 }
 
 fn topic_row(r: &rusqlite::Row) -> rusqlite::Result<Topic> {
@@ -154,12 +158,24 @@ const MSG_COLS: &str = "id,topic,sender,recipient,body,ts,question";
 
 /// Bring databases created by older versions up to `SCHEMA`.
 fn migrate(c: &Connection) -> Result<()> {
-    let has_question: bool = c.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='question'",
-        [],
-        |r| r.get::<_, i64>(0).map(|n| n > 0),
-    )?;
-    if !has_question {
+    let has = |table: &str, col: &str| -> rusqlite::Result<bool> {
+        c.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2",
+            [table, col],
+            |r| r.get::<_, i64>(0).map(|n| n > 0),
+        )
+    };
+    if !has("agents", "reason")? {
+        c.execute("ALTER TABLE agents ADD COLUMN reason TEXT", [])?;
+    }
+    // Silent turns are counted per topic so one topic's silent runs cannot park another topic.
+    if has("reads", "agent")? && !has("reads", "nomsg")? {
+        c.execute(
+            "ALTER TABLE reads ADD COLUMN nomsg INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !has("messages", "question")? {
         c.execute_batch(
             "ALTER TABLE messages ADD COLUMN question INTEGER NOT NULL DEFAULT 0;
             UPDATE messages SET question=1 WHERE recipient='human' AND body NOT LIKE 'DONE:%'

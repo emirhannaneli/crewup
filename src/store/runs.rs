@@ -55,15 +55,25 @@ impl Store {
             params![topic, agent, msg_before],
             |r| r.get::<_, i64>(0),
         )? > 0;
+        // Failures stay agent-wide (usage limits, auth and missing binaries affect every topic);
+        // silent turns are counted per topic.
         tx.execute(
-            "UPDATE agents SET failures = CASE WHEN ?2 THEN failures+1 ELSE 0 END,
-            nomsg = CASE WHEN ?2 THEN nomsg WHEN ?3 THEN 0 ELSE nomsg+1 END WHERE id=?1",
-            params![agent, failed, posted],
+            "UPDATE agents SET failures = CASE WHEN ?2 THEN failures+1 ELSE 0 END WHERE id=?1",
+            params![agent, failed],
         )?;
-        let (f, nm) = tx.query_row(
-            "SELECT failures,nomsg FROM agents WHERE id=?1",
-            [agent],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+        tx.execute(
+            "INSERT INTO reads(agent,topic,nomsg) VALUES(?1,?2,CASE WHEN ?3 OR ?4 THEN 0 ELSE 1 END)
+            ON CONFLICT(agent,topic) DO UPDATE SET
+              nomsg = CASE WHEN ?3 THEN nomsg WHEN ?4 THEN 0 ELSE nomsg+1 END",
+            params![agent, topic, failed, posted],
+        )?;
+        let f = tx.query_row("SELECT failures FROM agents WHERE id=?1", [agent], |r| {
+            r.get(0)
+        })?;
+        let nm = tx.query_row(
+            "SELECT nomsg FROM reads WHERE agent=?1 AND topic=?2",
+            params![agent, topic],
+            |r| r.get(0),
         )?;
         let t = tx.query_row(
             &format!("SELECT {TOPIC_COLS} FROM topics WHERE id=?1"),
@@ -83,12 +93,13 @@ impl Store {
     }
     pub fn agents(&self) -> Result<Vec<AgentRow>> {
         let c = self.c();
-        let mut s = c.prepare("SELECT id,status,failures FROM agents ORDER BY rowid")?;
+        let mut s = c.prepare("SELECT id,status,failures,reason FROM agents ORDER BY rowid")?;
         Ok(s.query_map([], |r| {
             Ok(AgentRow {
                 id: r.get(0)?,
                 status: r.get(1)?,
                 failures: r.get(2)?,
+                reason: r.get(3)?,
             })
         })?
         .collect::<std::result::Result<_, _>>()?)
@@ -100,14 +111,28 @@ impl Store {
         )?;
         Ok(())
     }
+    /// Stop nudging the agent and record why, so the UI can show it.
+    pub fn degrade_agent(&self, id: &str, reason: &str) -> Result<()> {
+        self.c().execute(
+            "UPDATE agents SET status='degraded', reason=?2 WHERE id=?1",
+            params![id, reason],
+        )?;
+        Ok(())
+    }
     pub fn reset_agent(&self, id: &str) -> Result<()> {
         self.c().execute(
-            "UPDATE agents SET status='idle', failures=0, nomsg=0 WHERE id=?1",
+            "UPDATE agents SET status='idle', failures=0, nomsg=0, reason=NULL WHERE id=?1",
             [id],
         )?;
         Ok(())
     }
 
+    /// Forget the silent-turn counts of one topic, e.g. when the user resumes it.
+    pub fn reset_silent_turns(&self, topic: i64) -> Result<()> {
+        self.c()
+            .execute("UPDATE reads SET nomsg=0 WHERE topic=?1", [topic])?;
+        Ok(())
+    }
     pub fn add_budget(&self, topic: i64, n: i64) -> Result<()> {
         self.c().execute(
             "UPDATE topics SET budget=spent+?2 WHERE id=?1",

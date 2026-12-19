@@ -37,7 +37,7 @@ fn e<T>(r: anyhow::Result<T>) -> Result<T, String> {
 struct TopicRead {
     /// Topic ID
     topic: i64,
-    /// Return only messages after this message ID
+    /// Return only messages after this message ID. Defaults to your last read in a resumed session; pass 0 for the full history.
     since: Option<i64>,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -98,7 +98,7 @@ impl Bridge {
             .collect::<Vec<_>>()))
     }
     #[tool(
-        description = "Return the topic's messages, tasks and locks. Mark the returned messages as read."
+        description = "Return the topic's new messages, tasks and locks, and mark the returned messages as read. `earlier` counts older messages left out; pass since=0 to read them."
     )]
     fn topic_read(&self, Parameters(p): Parameters<TopicRead>) -> Result<String, String> {
         Ok(js(&e(self.store.topic_read(

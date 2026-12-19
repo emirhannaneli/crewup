@@ -100,6 +100,20 @@ fn fit(s: &str, w: usize) -> String {
         s.chars().take(w.saturating_sub(1)).collect::<String>() + "…"
     }
 }
+/// The sidebar shows at most this many lines of a degraded agent's last error.
+const REASON_LINES: usize = 3;
+/// Wrap a degraded agent's last error into a few indented sidebar lines.
+fn degraded_reason(why: &str, w: usize) -> Vec<String> {
+    let flat = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let inner = w.saturating_sub(2);
+    let mut lines = wrap(&flat, inner);
+    if lines.len() > REASON_LINES {
+        lines.truncate(REASON_LINES);
+        let last = lines.pop().unwrap_or_default();
+        lines.push(fit(&(last + " …"), inner));
+    }
+    lines.into_iter().map(|s| format!("  {s}")).collect()
+}
 /// Greedy word wrap that keeps explicit newlines.
 fn wrap(text: &str, w: usize) -> Vec<String> {
     let w = w.max(8);
@@ -914,6 +928,14 @@ impl App {
                 sp(" ".repeat(pad), FG),
                 sp(txt, c),
             ]));
+            if a.status == AgentStatus::Degraded && !working.contains(&a.id) {
+                let why = a.reason.as_deref().unwrap_or("failed twice in a row");
+                l.extend(
+                    degraded_reason(why, w)
+                        .into_iter()
+                        .map(|s| Line::from(dim(s))),
+                );
+            }
         }
         l.push(Line::default());
         let done = self.tasks.iter().filter(|x| x.status == "done").count();

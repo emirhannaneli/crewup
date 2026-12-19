@@ -35,6 +35,7 @@ impl Dispatcher {
         for a in AGENTS {
             self.store.reset_agent(a)?;
         }
+        self.store.reset_silent_turns(topic)?;
         self.store.set_idle_nudged(topic, false)?;
         self.store.set_topic_status(topic, TopicStatus::Open)
     }

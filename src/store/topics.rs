@@ -74,7 +74,10 @@ impl Store {
             c.execute("UPDATE topics SET idle_nudged=0 WHERE id=?1", [topic])?;
         }
         if AGENTS.contains(&from) {
-            c.execute("UPDATE agents SET nomsg=0 WHERE id=?1", [from])?;
+            c.execute(
+                "UPDATE reads SET nomsg=0 WHERE agent=?1 AND topic=?2",
+                params![from, topic],
+            )?;
         }
         Ok(id)
     }
@@ -102,11 +105,32 @@ impl Store {
         )
     }
     /// Return messages, tasks and locks and mark the returned messages as read.
+    /// Without `since`, an agent with a saved session for the topic gets only the messages after
+    /// its last read, because the resumed session already holds the earlier ones. An agent without
+    /// a session (first run, or one interrupted before its session was saved) gets the full history.
     pub fn topic_read(&self, agent: &str, topic: i64, since: Option<i64>) -> Result<TopicSnapshot> {
         let t = self
             .topic(topic)?
             .ok_or_else(|| anyhow::anyhow!("topic {topic} not found"))?;
-        let msgs = self.messages(topic, since.unwrap_or(0))?;
+        let since = match since {
+            Some(s) => s,
+            None if self.session(topic, agent)?.is_some() => self
+                .c()
+                .query_row(
+                    "SELECT last_read FROM reads WHERE agent=?1 AND topic=?2",
+                    params![agent, topic],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0),
+            None => 0,
+        };
+        let earlier = self.c().query_row(
+            "SELECT COUNT(*) FROM messages WHERE topic=?1 AND id<=?2",
+            params![topic, since],
+            |r| r.get(0),
+        )?;
+        let msgs = self.messages(topic, since)?;
         if let Some(last) = msgs.last() {
             self.c().execute(
                 "INSERT INTO reads(agent,topic,last_read) VALUES(?1,?2,?3)
@@ -116,6 +140,7 @@ impl Store {
         }
         Ok(TopicSnapshot {
             topic: t,
+            earlier,
             messages: msgs,
             tasks: self.tasks(topic)?,
             locks: self.locks(Some(topic))?,

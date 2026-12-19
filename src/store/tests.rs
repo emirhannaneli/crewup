@@ -152,10 +152,107 @@ fn migrate_adds_question_flag_to_old_databases() {
 }
 
 #[test]
+fn degrade_records_reason_and_reset_clears_it() {
+    let s = Store::memory();
+    let get = |s: &Store| {
+        s.agents()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "codex")
+            .unwrap()
+    };
+    s.degrade_agent("codex", "usage limit").unwrap();
+    let a = get(&s);
+    assert_eq!(a.status, AgentStatus::Degraded);
+    assert_eq!(a.reason.as_deref(), Some("usage limit"));
+    s.reset_agent("codex").unwrap();
+    let a = get(&s);
+    assert_eq!(a.status, AgentStatus::Idle);
+    assert_eq!(a.reason, None);
+}
+
+#[test]
 fn only_ask_human_marks_a_question() {
     let s = Store::memory();
     let t = s.create_topic("x", "claude", 30).unwrap();
     s.ask_human(t, "claude", "which one?").unwrap();
     s.post(t, "claude", "human", "status").unwrap();
     assert_eq!(question_flags(&s.c()), [true, false]);
+}
+
+#[test]
+fn silent_turns_are_counted_per_topic() {
+    let s = Store::memory();
+    let a = s.create_topic("a", "claude", 30).unwrap();
+    let b = s.create_topic("b", "claude", 30).unwrap();
+    let silent = |t| {
+        let run = s.run_start(t, "codex", 0, "", 0).unwrap();
+        s.finish_run(run, t, "codex", 0, false, s.last_msg_id(t).unwrap())
+            .unwrap()
+            .unwrap()
+            .2
+    };
+    assert_eq!(silent(a), 1);
+    // A silent turn in another topic must not count toward this one.
+    assert_eq!(silent(b), 1);
+    assert_eq!(silent(a), 2);
+    // Posting resets only the topic posted to.
+    s.post(a, "codex", "all", "hi").unwrap();
+    assert_eq!(silent(a), 1);
+    assert_eq!(silent(b), 2);
+    s.reset_silent_turns(b).unwrap();
+    assert_eq!(silent(b), 1);
+}
+
+#[test]
+fn topic_read_skips_history_already_in_the_session() {
+    let s = Store::memory();
+    let t = s.create_topic("x", "claude", 30).unwrap();
+    s.post(t, "you", "claude", "one").unwrap();
+    // No session yet: full history.
+    let r = s.topic_read("claude", t, None).unwrap();
+    assert_eq!((r.earlier, r.messages.len()), (0, 1));
+    let two = s.post(t, "codex", "claude", "two").unwrap();
+    // Still no session (e.g. the run was interrupted): full history again.
+    assert_eq!(s.topic_read("claude", t, None).unwrap().messages.len(), 2);
+    s.set_session(t, "claude", "sid").unwrap();
+    s.post(t, "you", "claude", "three").unwrap();
+    let r = s.topic_read("claude", t, None).unwrap();
+    assert_eq!(r.earlier, 2);
+    let bodies: Vec<_> = r.messages.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(bodies, ["three"]);
+    // An explicit `since` still wins.
+    assert_eq!(
+        s.topic_read("claude", t, Some(0)).unwrap().messages.len(),
+        3
+    );
+    assert_eq!(
+        s.topic_read("claude", t, Some(two - 1))
+            .unwrap()
+            .messages
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn migrate_adds_silent_turn_counter_to_reads() {
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE agents(id TEXT PRIMARY KEY, provider TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'idle',
+          failures INTEGER NOT NULL DEFAULT 0, nomsg INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, topic INTEGER NOT NULL, sender TEXT NOT NULL,
+          recipient TEXT NOT NULL, body TEXT NOT NULL, ts INTEGER NOT NULL DEFAULT (unixepoch()));
+        CREATE TABLE reads(agent TEXT NOT NULL, topic INTEGER NOT NULL, last_read INTEGER NOT NULL DEFAULT 0,
+          nudged INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(agent, topic));
+        INSERT INTO reads(agent,topic,last_read) VALUES('codex',1,5);",
+    )
+    .unwrap();
+    migrate(&c).unwrap();
+    let n: i64 = c
+        .query_row("SELECT nomsg FROM reads WHERE agent='codex'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 0);
 }
