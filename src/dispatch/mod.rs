@@ -153,16 +153,13 @@ impl Dispatcher {
             .filter(|t| t.status == TopicStatus::Open)
         {
             let inflight = live_counts.get(&t.id).copied().unwrap_or(0);
-            if t.spent + inflight >= t.budget {
+            if let Some(why) = self.exhausted(&t, inflight)? {
                 if inflight == 0 {
                     self.store
                         .set_topic_status(t.id, TopicStatus::BudgetExhausted)?;
                     self.note(
                         t.id,
-                        &format!(
-                            "Turn budget exhausted ({}/{}). Run `crew resume {}` to continue.",
-                            t.spent, t.budget, t.id
-                        ),
+                        &format!("{why}. Run `crew resume {}` to continue.", t.id),
                     )?;
                 }
                 continue;
@@ -192,6 +189,38 @@ impl Dispatcher {
             }
         }
         Ok(())
+    }
+
+    /// Which budget, if any, stops new runs in the topic. Cost and tokens are known only after a run
+    /// ends, so a run in flight can overshoot those caps; the turn budget counts runs in flight.
+    fn exhausted(&self, t: &crate::store::Topic, inflight: i64) -> Result<Option<String>> {
+        if t.spent + inflight >= t.budget {
+            return Ok(Some(format!(
+                "Turn budget exhausted ({}/{})",
+                t.spent, t.budget
+            )));
+        }
+        if t.budget_usd.is_none() && t.budget_tokens.is_none() {
+            return Ok(None);
+        }
+        let u = self.store.topic_usage(t.id)?;
+        if let Some(max) = t.budget_usd
+            && u.cost_usd.unwrap_or(0.0) >= max
+        {
+            return Ok(Some(format!(
+                "Cost budget exhausted (${:.2}/${max:.2})",
+                u.cost_usd.unwrap_or(0.0)
+            )));
+        }
+        if let Some(max) = t.budget_tokens
+            && u.tokens() >= max
+        {
+            return Ok(Some(format!(
+                "Token budget exhausted ({}/{max} tokens)",
+                u.tokens()
+            )));
+        }
+        Ok(None)
     }
 
     /// An agent can be woken if it is in this crew (has a provider) and is not degraded.

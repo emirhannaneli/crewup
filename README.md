@@ -87,6 +87,8 @@ The composer supports the usual editing keys: ←/→, Home/End, Ctrl+A/E, Ctrl+
 ```toml
 lead = "claude"              # Default lead agent: claude | codex | agy
 budget = 30                  # Turn budget per topic
+# budget_usd = 5.0           # Optional cost cap per topic (only Claude reports prices)
+# budget_tokens = 2000000    # Optional token cap per topic (input + output + cache reads, all agents)
 port = 7788                  # Bridge port on 127.0.0.1
 run_timeout_min = 15         # Timeout for a single agent run
 max_parallel = 3             # Maximum agents running at once
@@ -102,6 +104,10 @@ agents = ["claude", "codex", "agy"]  # Agents taking part; leave one out to run 
 # codex = "gpt-5.5"
 # agy = "gemini-4-neon-medium"
 ```
+
+A topic stops with "budget exhausted" at whichever cap it reaches first: turns, cost or tokens. Cost and tokens are known
+only when a run ends, so a run in progress can go past those caps. `crew resume` extends every cap by its configured amount
+from what the topic has used so far.
 
 An agent left out of `agents` is never woken, cannot receive messages or tasks, and is hidden in the TUI. An agent whose CLI is
 not installed is marked as degraded with the reason "not installed" when crew starts.

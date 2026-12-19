@@ -36,6 +36,27 @@ impl Store {
         )?;
         Ok(())
     }
+    /// Set the topic's cost and token caps to what it has used so far plus `usd` / `tokens`,
+    /// like `add_budget` does for turns; None removes the cap.
+    pub fn extend_limits(&self, topic: i64, usd: Option<f64>, tokens: Option<i64>) -> Result<()> {
+        self.c().execute(
+            "UPDATE topics SET
+              budget_usd = CASE WHEN ?2 IS NULL THEN NULL
+                ELSE ?2 + COALESCE((SELECT SUM(cost_usd) FROM runs WHERE topic=?1), 0) END,
+              budget_tokens = CASE WHEN ?3 IS NULL THEN NULL
+                ELSE ?3 + COALESCE((SELECT SUM(COALESCE(tokens_in,0) + COALESCE(tokens_out,0)
+                  + COALESCE(tokens_cache,0)) FROM runs WHERE topic=?1), 0) END
+            WHERE id=?1",
+            params![topic, usd, tokens],
+        )?;
+        Ok(())
+    }
+    /// Total token use and cost of one topic.
+    pub fn topic_usage(&self, topic: i64) -> Result<Usage> {
+        Ok(Usage::total(
+            self.usage_by_agent(topic)?.iter().map(|(_, u)| u),
+        ))
+    }
     /// Token use and cost of one topic, per agent, in agent order.
     pub fn usage_by_agent(&self, topic: i64) -> Result<Vec<(String, Usage)>> {
         let c = self.c();

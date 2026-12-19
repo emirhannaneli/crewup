@@ -129,13 +129,15 @@ fn job_shows_token_use_and_cost() {
         let run = st.run_start(t, agent, 0, "", 0).unwrap();
         st.set_run_usage(run, &u).unwrap();
     }
+    // A $5 cap on top of the $1.25 already used.
+    st.extend_limits(t, Some(5.0), None).unwrap();
     app.refresh().unwrap();
     app.open(t);
     let text = screen(&mut app, &mut term);
     has(
         &text,
         &[
-            "turns 0/30 · 343.5k tok · $1.25",
+            "turns 0/30 · 343.5k tok · $1.25 (cap $6.25)",
             "301.5k tok · $1.25",
             "42.0k tok",
         ],

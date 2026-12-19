@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub lead: String,
     pub budget: i64,
+    /// Optional cost cap per topic in USD. Only Claude reports prices, so other agents' runs count as free.
+    pub budget_usd: Option<f64>,
+    /// Optional token cap per topic, counting input, output and cache reads of every agent.
+    pub budget_tokens: Option<i64>,
     pub port: u16,
     pub run_timeout_min: u64,
     pub max_parallel: usize,
@@ -38,6 +42,13 @@ impl Config {
             .collect()
     }
     fn validate(&self) -> Result<()> {
+        // `x > 0.0` is false for NaN too, so NaN is rejected.
+        let usd_ok = self.budget_usd.is_none_or(|x| x > 0.0);
+        if !usd_ok || self.budget_tokens.is_some_and(|x| x <= 0) {
+            anyhow::bail!(
+                "budget_usd and budget_tokens must be positive; leave them out for no cap"
+            );
+        }
         for a in self.agents.iter().chain(self.models.keys()) {
             if !AGENTS.contains(&a.as_str()) {
                 anyhow::bail!("unknown agent '{a}' (known agents: {})", AGENTS.join(", "));
@@ -88,6 +99,8 @@ impl Default for Config {
             mcp_servers: Vec::new(),
             user_settings: false,
             log_keep_days: 14,
+            budget_usd: None,
+            budget_tokens: None,
             agents: AGENTS.iter().map(|a| a.to_string()).collect(),
             models: BTreeMap::new(),
         }
@@ -196,6 +209,10 @@ mod tests {
         assert!(bad("agents = [\"codex\"]"), "the lead must be enabled");
         assert!(bad("[models]\ngpt = \"x\""));
         assert!(bad("[models]\nagy = \"x y\""));
+        assert!(bad("budget_usd = 0.0"));
+        assert!(bad("budget_tokens = -5"));
+        let c: Config = toml::from_str("budget_usd = 2.5\nbudget_tokens = 1000000").unwrap();
+        assert!(c.validate().is_ok());
     }
 
     #[test]

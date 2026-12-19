@@ -331,6 +331,111 @@ async fn run_usage_is_recorded_per_agent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cost_caps_stop_the_topic_and_resume_extends_them() {
+    // Claude runs cost $1 each; claude and codex keep pinging each other.
+    let st = Arc::new(Store::memory());
+    let cfg = Config {
+        budget_usd: Some(2.5),
+        budget_tokens: None,
+        ..Config::default()
+    };
+    let d = Dispatcher::new(
+        st.clone(),
+        cfg,
+        std::env::temp_dir(),
+        Permissions::Workspace,
+        vec![
+            fake_with_usage(st.clone(), "claude", "codex", Some(1.0)),
+            fake_with_usage(st.clone(), "codex", "claude", None),
+        ],
+        HashMap::new(),
+    );
+    let ct = CancellationToken::new();
+    tokio::spawn(d.clone().run_loop(ct.clone()));
+    let t = d.ask("x", None, None).unwrap();
+    until(|| st.topic(t).unwrap().unwrap().status == TopicStatus::BudgetExhausted).await;
+    let cost = |st: &Store| st.topic_usage(t).unwrap().cost_usd.unwrap();
+    assert_eq!(cost(&st), 3.0, "stops at the first check at or past $2.50");
+    let note = st.messages(t, 0).unwrap().into_iter().last().unwrap().body;
+    assert!(
+        note.starts_with("Cost budget exhausted ($3.00/$2.50)"),
+        "{note}"
+    );
+    d.resume_topic(t, None).unwrap();
+    assert_eq!(st.topic(t).unwrap().unwrap().budget_usd, Some(5.5));
+    until(|| st.topic(t).unwrap().unwrap().status == TopicStatus::BudgetExhausted).await;
+    assert!(cost(&st) >= 5.5);
+    ct.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn token_caps_stop_the_topic() {
+    let st = Arc::new(Store::memory());
+    let cfg = Config {
+        budget_tokens: Some(2_500),
+        ..Config::default()
+    };
+    let d = Dispatcher::new(
+        st.clone(),
+        cfg,
+        std::env::temp_dir(),
+        Permissions::Workspace,
+        vec![
+            fake_with_usage(st.clone(), "claude", "codex", None),
+            fake_with_usage(st.clone(), "codex", "claude", None),
+        ],
+        HashMap::new(),
+    );
+    let ct = CancellationToken::new();
+    tokio::spawn(d.clone().run_loop(ct.clone()));
+    let t = d.ask("x", None, None).unwrap();
+    until(|| st.topic(t).unwrap().unwrap().status == TopicStatus::BudgetExhausted).await;
+    assert_eq!(st.topic_usage(t).unwrap().tokens(), 3_000);
+    ct.cancel();
+}
+
+/// A fake agent that posts to `to` and reports 1000 tokens (and `cost`) per run.
+fn fake_with_usage(
+    st: Arc<Store>,
+    id: &'static str,
+    to: &'static str,
+    cost: Option<f64>,
+) -> Arc<dyn Provider> {
+    let inner = fake(
+        id,
+        st,
+        5,
+        Arc::new(move |s, t, _| {
+            s.post(t, id, to, "ping").unwrap();
+            true
+        }),
+    );
+    Arc::new(WithUsage(inner, cost))
+}
+struct WithUsage(Arc<dyn Provider>, Option<f64>);
+#[async_trait::async_trait]
+impl Provider for WithUsage {
+    fn id(&self) -> &'static str {
+        self.0.id()
+    }
+    async fn detect(&self) -> crate::providers::Detected {
+        self.0.detect().await
+    }
+    fn install_mcp(&self, p: &std::path::Path, u: &str) -> Result<()> {
+        self.0.install_mcp(p, u)
+    }
+    async fn run(&self, r: RunRequest) -> Result<RunOutcome> {
+        let mut o = self.0.run(r).await?;
+        o.usage = crate::store::Usage {
+            input: 1_000,
+            cost_usd: self.1,
+            ..Default::default()
+        };
+        Ok(o)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn agents_outside_the_crew_do_not_keep_the_topic_open() {
     // Only claude is in the crew; a message to codex must not keep the loop waiting for it.
     let (d, st, ct) = setup(

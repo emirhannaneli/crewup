@@ -32,6 +32,9 @@ impl Dispatcher {
         let _g = self.gate();
         self.store
             .add_budget(topic, budget.unwrap_or(self.cfg.budget))?;
+        // Cost and token caps restart from what the topic has used, like the turn budget.
+        self.store
+            .extend_limits(topic, self.cfg.budget_usd, self.cfg.budget_tokens)?;
         // Resume gives failing agents another chance, but cannot make a missing CLI appear.
         let missing = self.missing().clone();
         for a in AGENTS {
@@ -72,6 +75,8 @@ impl Dispatcher {
         let id = self
             .store
             .create_topic(&title, lead, budget.unwrap_or(self.cfg.budget))?;
+        self.store
+            .extend_limits(id, self.cfg.budget_usd, self.cfg.budget_tokens)?;
         self.store.post(id, "you", lead, text)?;
         Ok(id)
     }

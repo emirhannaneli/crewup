@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY, provider TEXT NOT NULL, s
   failures INTEGER NOT NULL DEFAULT 0, nomsg INTEGER NOT NULL DEFAULT 0, reason TEXT);
 CREATE TABLE IF NOT EXISTS topics(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, lead TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'open', budget INTEGER NOT NULL, spent INTEGER NOT NULL DEFAULT 0,
-  idle_nudged INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT (unixepoch()));
+  idle_nudged INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT (unixepoch()),
+  budget_usd REAL, budget_tokens INTEGER);
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, topic INTEGER NOT NULL, sender TEXT NOT NULL,
   recipient TEXT NOT NULL, body TEXT NOT NULL, ts INTEGER NOT NULL DEFAULT (unixepoch()),
   question INTEGER NOT NULL DEFAULT 0);
@@ -140,6 +141,9 @@ pub struct Topic {
     pub status: TopicStatus,
     pub budget: i64,
     pub spent: i64,
+    /// Optional cost and token caps for the whole topic, compared with the sum of its runs' usage.
+    pub budget_usd: Option<f64>,
+    pub budget_tokens: Option<i64>,
 }
 #[derive(Serialize, Clone, Debug)]
 pub struct Msg {
@@ -193,6 +197,8 @@ fn topic_row(r: &rusqlite::Row) -> rusqlite::Result<Topic> {
         status: r.get(3)?,
         budget: r.get(4)?,
         spent: r.get(5)?,
+        budget_usd: r.get(6)?,
+        budget_tokens: r.get(7)?,
     })
 }
 fn msg_row(r: &rusqlite::Row) -> rusqlite::Result<Msg> {
@@ -208,7 +214,7 @@ fn msg_row(r: &rusqlite::Row) -> rusqlite::Result<Msg> {
 }
 /// Match messages sent directly to the agent or to everyone, excluding the agent's own messages.
 const FOR_AGENT: &str = "m.sender != ?1 AND (m.recipient = ?1 OR m.recipient = 'all')";
-const TOPIC_COLS: &str = "id,title,lead,status,budget,spent";
+const TOPIC_COLS: &str = "id,title,lead,status,budget,spent,budget_usd,budget_tokens";
 const MSG_COLS: &str = "id,topic,sender,recipient,body,ts,question";
 
 /// Bring databases created by older versions up to `SCHEMA`.
@@ -228,6 +234,12 @@ fn migrate(c: &Connection) -> Result<()> {
         c.execute(
             "ALTER TABLE reads ADD COLUMN nomsg INTEGER NOT NULL DEFAULT 0",
             [],
+        )?;
+    }
+    if has("topics", "id")? && !has("topics", "budget_usd")? {
+        c.execute_batch(
+            "ALTER TABLE topics ADD COLUMN budget_usd REAL;
+            ALTER TABLE topics ADD COLUMN budget_tokens INTEGER;",
         )?;
     }
     if has("runs", "id")? && !has("runs", "cost_usd")? {

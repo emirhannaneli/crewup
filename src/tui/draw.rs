@@ -100,6 +100,27 @@ fn fit(s: &str, w: usize) -> String {
         s.chars().take(w.saturating_sub(1)).collect::<String>() + "…"
     }
 }
+/// The topic's cost and token caps for the job header, e.g. ` (cap $5.00 · 2.0M tok)`; empty without caps.
+fn caps(t: &Topic) -> String {
+    let mut c = vec![];
+    if let Some(usd) = t.budget_usd {
+        c.push(format!("${usd:.2}"));
+    }
+    if let Some(n) = t.budget_tokens {
+        c.push(
+            Usage {
+                input: n,
+                ..Default::default()
+            }
+            .to_string(),
+        );
+    }
+    if c.is_empty() {
+        String::new()
+    } else {
+        format!(" (cap {})", c.join(" · "))
+    }
+}
 /// The sidebar shows at most this many lines of a degraded agent's last error.
 const REASON_LINES: usize = 3;
 /// Wrap a degraded agent's last error into a few indented sidebar lines.
@@ -726,6 +747,7 @@ impl App {
                 } else {
                     format!(" · {}", Usage::total(self.usage.iter().map(|(_, u)| u)))
                 }),
+                dim(caps(&t)),
                 dim("   lead "),
                 sp(t.lead.clone(), agent_color(&t.lead)),
             ],
