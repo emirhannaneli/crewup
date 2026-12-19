@@ -7,6 +7,8 @@ pub struct Fake {
     pub id: &'static str,
     pub script: Arc<Script>,
     pub delay: Duration,
+    /// Pretend the CLI is not on PATH.
+    pub missing: bool,
 }
 
 #[async_trait]
@@ -16,7 +18,7 @@ impl Provider for Fake {
     }
     async fn detect(&self) -> Detected {
         Detected {
-            installed: true,
+            installed: !self.missing,
             version: "fake".into(),
         }
     }

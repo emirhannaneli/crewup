@@ -32,8 +32,14 @@ impl Dispatcher {
         let _g = self.gate();
         self.store
             .add_budget(topic, budget.unwrap_or(self.cfg.budget))?;
+        // Resume gives failing agents another chance, but cannot make a missing CLI appear.
+        let missing = self.missing().clone();
         for a in AGENTS {
-            self.store.reset_agent(a)?;
+            if missing.iter().any(|m| m == a) {
+                self.store.degrade_agent(a, &super::not_installed(a))?;
+            } else {
+                self.store.reset_agent(a)?;
+            }
         }
         self.store.reset_silent_turns(topic)?;
         self.store.set_idle_nudged(topic, false)?;
@@ -52,6 +58,11 @@ impl Dispatcher {
     }
     pub fn ask(&self, text: &str, lead: Option<&str>, budget: Option<i64>) -> Result<i64> {
         let lead = lead.unwrap_or(&self.cfg.lead);
+        if self.missing().iter().any(|m| m == lead) {
+            anyhow::bail!(
+                "the lead {lead} is not installed; install it or pick another lead with --lead"
+            );
+        }
         let title: String = text.chars().take(60).collect();
         let id = self
             .store

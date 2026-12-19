@@ -9,6 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+const NOT_INSTALLED: &str = "not installed";
+fn not_installed(agent: &str) -> String {
+    format!("{NOT_INSTALLED}: `{agent}` was not found on PATH. Install it and restart crew.")
+}
+
 struct Live {
     agent: String,
     topic: i64,
@@ -24,6 +29,8 @@ pub struct Dispatcher {
     /// Agent to MCP URL mapping
     pub mcp_urls: HashMap<String, String>,
     live: Mutex<HashMap<i64, Live>>,
+    /// Agents whose CLI was not found at startup. They stay degraded, even across `resume`.
+    missing: Mutex<Vec<String>>,
     /// Serialize ticks, stops, resumes and user messages so stopped topics cannot start new turns.
     gate: Mutex<()>,
 }
@@ -49,6 +56,7 @@ impl Dispatcher {
             providers,
             mcp_urls,
             live: Mutex::new(HashMap::new()),
+            missing: Mutex::new(Vec::new()),
             gate: Mutex::new(()),
         })
     }
@@ -59,6 +67,10 @@ impl Dispatcher {
             &["claude", "codex", "agy"],
         );
         let _ = self.store.recover();
+        // Before the first tick, so an agent without a CLI never costs a turn.
+        if let Err(e) = self.check_installed().await {
+            tracing::error!("check_installed: {e:#}");
+        }
         loop {
             if let Err(e) = self.tick() {
                 tracing::error!("tick: {e:#}");
@@ -68,6 +80,33 @@ impl Dispatcher {
         self.stop_all();
     }
 
+    /// Degrade agents whose CLI is missing, with the reason shown in the UI, and lift that
+    /// degradation from agents that have since been installed.
+    pub async fn check_installed(&self) -> Result<()> {
+        let mut missing = Vec::new();
+        for p in self.providers.values() {
+            if !p.detect().await.installed {
+                missing.push(p.id().to_string());
+            }
+        }
+        let _g = self.gate();
+        for a in self.store.agents()? {
+            if missing.contains(&a.id) {
+                self.store.degrade_agent(&a.id, &not_installed(&a.id))?;
+            } else if a
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(NOT_INSTALLED))
+            {
+                self.store.reset_agent(&a.id)?;
+            }
+        }
+        *self.missing() = missing;
+        Ok(())
+    }
+    fn missing(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.missing.lock().unwrap_or_else(|e| e.into_inner())
+    }
     fn gate(&self) -> std::sync::MutexGuard<'_, ()> {
         self.gate.lock().unwrap_or_else(|e| e.into_inner())
     }

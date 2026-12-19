@@ -10,6 +10,7 @@ fn fake(id: &'static str, st: Arc<Store>, delay_ms: u64, act: Act) -> Arc<dyn Pr
     Arc::new(Fake {
         id,
         delay: Duration::from_millis(delay_ms),
+        missing: false,
         script: Arc::new(move |r| {
             let topic: i64 = r
                 .prompt
@@ -206,6 +207,86 @@ async fn run_end_releases_only_that_agents_locks() {
         .collect();
     assert_eq!(left, ["src/b.rs"], "another agent's lock must survive");
     ct.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_cli_is_never_woken_and_stays_degraded_across_resume() {
+    let (d, st, ct) = setup(
+        |st| {
+            vec![
+                fake("claude", st, 5, Arc::new(|_, _, _| true)),
+                Arc::new(Fake {
+                    id: "codex",
+                    delay: Duration::ZERO,
+                    missing: true,
+                    script: Arc::new(|_| panic!("a missing CLI must not run")),
+                }),
+            ]
+        },
+        Config::default(),
+    );
+    let codex = |st: &Store| {
+        st.agents()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "codex")
+            .unwrap()
+    };
+    until(|| codex(&st).status == AgentStatus::Degraded).await;
+    assert!(codex(&st).reason.unwrap().starts_with("not installed"));
+    let t = d.ask("x", None, None).unwrap();
+    st.post(t, "you", "codex", "are you there?").unwrap();
+    d.resume_topic(t, None).unwrap();
+    assert_eq!(
+        codex(&st).status,
+        AgentStatus::Degraded,
+        "resume must not revive a missing CLI"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        st.runs_active(Some(t))
+            .unwrap()
+            .iter()
+            .all(|r| r.1 != "codex")
+    );
+    assert!(
+        d.ask("y", Some("codex"), None).is_err(),
+        "a missing lead is rejected"
+    );
+    ct.cancel();
+}
+
+#[tokio::test]
+async fn installing_the_cli_lifts_the_degradation() {
+    let st = Arc::new(Store::memory());
+    st.degrade_agent("codex", &not_installed("codex")).unwrap();
+    st.degrade_agent("agy", "usage limit").unwrap();
+    let d = Dispatcher::new(
+        st.clone(),
+        Config::default(),
+        std::env::temp_dir(),
+        Permissions::Workspace,
+        vec![
+            fake("codex", st.clone(), 0, Arc::new(|_, _, _| true)),
+            fake("agy", st.clone(), 0, Arc::new(|_, _, _| true)),
+        ],
+        HashMap::new(),
+    );
+    d.check_installed().await.unwrap();
+    let status = |id: &str| {
+        st.agents()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == id)
+            .unwrap()
+            .status
+    };
+    assert_eq!(status("codex"), AgentStatus::Idle);
+    assert_eq!(
+        status("agy"),
+        AgentStatus::Degraded,
+        "other failures stay until resume"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
