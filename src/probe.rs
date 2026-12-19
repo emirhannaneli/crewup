@@ -43,6 +43,10 @@ pub async fn run(name: &str, yolo: bool) -> Result<()> {
     } else {
         Permissions::WorkspaceShell
     };
+    // Use the current project's MCP and settings options so `crew probe` checks what crew runs will get.
+    let extra = crate::config::Project::find()
+        .map(|p| p.cfg)
+        .unwrap_or_default();
     let mk = |prompt: String, session: Option<String>, n: u32| RunRequest {
         project: dir.clone(),
         prompt,
@@ -50,6 +54,8 @@ pub async fn run(name: &str, yolo: bool) -> Result<()> {
         timeout: Duration::from_secs(300),
         permissions: perms.clone(),
         shell_allow: vec!["git".into()],
+        mcp_servers: extra.mcp_servers.clone(),
+        user_settings: extra.user_settings,
         mcp_url: url.clone(),
         log: dir.join(format!("run{n}.log")),
         cancel: ct.clone(),
@@ -76,16 +82,45 @@ pub async fn run(name: &str, yolo: bool) -> Result<()> {
         .iter()
         .any(|m| m.sender == name && m.body.contains("probe-2") && m.body.contains(&word));
     let sid2_same = r2.session.as_deref() == Some(sid.as_str());
+    // Third run, only when crewup.toml lists user MCP servers: each must be callable, and skills are reported.
+    let mut servers_ok = true;
+    if !extra.mcp_servers.is_empty() {
+        let list = extra.mcp_servers.join(", ");
+        let r3 = provider.run(mk(format!(
+            "For each of these MCP servers: {list} — call one harmless read-only tool of it (a list, search or get tool). \
+             Then use the crewup `post` tool once to send to topic {topic} one line per server in the form \
+             'probe-3 <server>: ok' or 'probe-3 <server>: failed <reason>', plus a line 'probe-3 skills: <names of the skills you can use>'. Stop after posting."),
+            Some(sid.clone()), 3)).await?;
+        println!("run 3: {:?}", r3);
+        let report: String = store
+            .messages(topic, 0)?
+            .into_iter()
+            .filter(|m| m.sender == name && m.body.contains("probe-3"))
+            .map(|m| m.body)
+            .collect::<Vec<_>>()
+            .join("\n");
+        println!("\nMCP/skill report:\n{report}");
+        servers_ok = r3.success
+            && extra
+                .mcp_servers
+                .iter()
+                .all(|s| report.contains(&format!("{s}: ok")));
+    }
     ct.cancel();
     println!(
-        "\nsession ID captured: {}\nMCP tool worked (post #1): {}\nsecond run recalled the word (post #2): {}\nsame session: {}\nlogs: {}",
+        "\nsession ID captured: {}\nMCP tool worked (post #1): {}\nsecond run recalled the word (post #2): {}\nsame session: {}\nuser MCP servers callable: {}\nlogs: {}",
         yn(true),
         yn(posted1),
         yn(posted2),
         yn(sid2_same),
+        if extra.mcp_servers.is_empty() {
+            "skipped (mcp_servers is empty)"
+        } else {
+            yn(servers_ok)
+        },
         dir.display()
     );
-    if !(r1.success && r2.success && posted1 && posted2) {
+    if !(r1.success && r2.success && posted1 && posted2 && servers_ok) {
         bail!("probe FAILED");
     }
     println!("probe PASSED");

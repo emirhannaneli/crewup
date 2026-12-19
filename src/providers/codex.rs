@@ -36,11 +36,14 @@ impl Provider for Codex {
             "approval_policy=\"never\"",
         ]);
         c.args(["-c", &format!("mcp_servers.crewup.url=\"{}\"", r.mcp_url)]);
-        // approval_policy=never rejects MCP calls that need approval. Preapprove only the bridge server.
-        c.args([
-            "-c",
-            "mcp_servers.crewup.default_tools_approval_mode=\"approve\"",
-        ]);
+        // approval_policy=never rejects MCP calls that need approval. Preapprove the bridge and the user's own servers
+        // listed in `mcp_servers`; those must already be defined in ~/.codex/config.toml.
+        for s in std::iter::once("crewup").chain(r.mcp_servers.iter().map(String::as_str)) {
+            c.args([
+                "-c",
+                &format!("mcp_servers.{s}.default_tools_approval_mode=\"approve\""),
+            ]);
+        }
         c.arg(&r.prompt);
         let e = exec(c, &r.log, r.timeout, &r.cancel).await?;
         let (mut session, mut failed) = (r.session.clone(), None);

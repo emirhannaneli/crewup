@@ -207,6 +207,8 @@ impl Dispatcher {
                 timeout: Duration::from_secs(me.cfg.run_timeout_min * 60),
                 permissions: me.perms.clone(),
                 shell_allow: me.cfg.shell_allow.clone(),
+                mcp_servers: me.cfg.mcp_servers.clone(),
+                user_settings: me.cfg.user_settings,
                 mcp_url: me.mcp_urls.get(&agent).cloned().unwrap_or_default(),
                 log,
                 cancel,

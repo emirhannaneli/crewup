@@ -33,6 +33,10 @@ pub struct RunRequest {
     pub permissions: Permissions,
     /// Commands allowed at the `workspace+shell` level (e.g. "git", "cargo").
     pub shell_allow: Vec<String>,
+    /// Extra MCP servers (by name) the agent may use without approval.
+    pub mcp_servers: Vec<String>,
+    /// Claude only: load user settings (plugins, their skills and MCP servers).
+    pub user_settings: bool,
     pub mcp_url: String,
     pub log: PathBuf,
     pub cancel: CancellationToken,

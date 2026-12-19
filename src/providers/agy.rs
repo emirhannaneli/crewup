@@ -52,7 +52,10 @@ impl Provider for Agy {
             c.args(["--conversation", s]);
         }
         // Pass permissions via --settings for each run to preserve the user's global settings.
-        let mut allow = vec!["mcp(crewup/*)".to_string()];
+        let mut allow: Vec<String> = std::iter::once("crewup")
+            .chain(r.mcp_servers.iter().map(String::as_str))
+            .map(|s| format!("mcp({s}/*)"))
+            .collect();
         match r.permissions {
             Permissions::Workspace => {
                 c.args(["--mode", "accept-edits"]);

@@ -92,7 +92,24 @@ run_timeout_min = 15         # Timeout for a single agent run
 max_parallel = 3             # Maximum agents running at once
 permission = "workspace"     # "workspace" or "workspace+shell"; full access needs `crew up --yolo`
 shell_allow = ["git", "cargo"]  # Shell commands allowed at "workspace+shell"
+mcp_servers = []             # Your own MCP servers agents may use without approval, e.g. ["github", "context7"]
+user_settings = false        # Claude: load user settings, so user plugins and their skills/MCP servers are available
 ```
+
+### Skills and MCP servers
+
+Project skills (`.claude/skills/`, `.agents/skills/`) are available to the agents as usual; Claude may load them at every
+permission level. To let agents use your own MCP servers in crew runs, list their names in `mcp_servers`. A name must match
+the server as it is configured in each agent's own settings (Claude: `claude mcp add` / `.mcp.json`; Codex:
+`[mcp_servers.<name>]` in `~/.codex/config.toml`; Antigravity: its MCP config). For each listed server:
+
+- Claude loads your MCP servers (no `--strict-mcp-config`) and allows `mcp__<name>`.
+- Codex pre-approves the server with `mcp_servers.<name>.default_tools_approval_mode="approve"`.
+- Antigravity allows `mcp(<name>/*)`.
+
+Listed servers can act in external systems (e.g. open issues or send messages), so list only the ones you trust agents
+with. Set `user_settings = true` to load Claude's user settings and plugins; it is off by default because user hooks and
+permission rules can conflict with crewup's allowlist. Run `crew probe <agent>` to check that each listed server is callable.
 
 Permission levels:
 

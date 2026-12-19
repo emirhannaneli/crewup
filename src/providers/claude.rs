@@ -2,6 +2,20 @@ use super::*;
 
 pub struct Claude;
 
+/// `--allowedTools` below full access: the bridge, the user's listed MCP servers, skills
+/// (they only load instructions) and, at `workspace+shell`, the allowed commands.
+fn allowed_tools(r: &RunRequest) -> Vec<String> {
+    let mut allow: Vec<String> = std::iter::once("crewup")
+        .chain(r.mcp_servers.iter().map(String::as_str))
+        .map(|s| format!("mcp__{s}"))
+        .collect();
+    allow.push("Skill".into());
+    if r.permissions == Permissions::WorkspaceShell {
+        allow.extend(r.shell_allow.iter().map(|x| format!("Bash({x}:*)")));
+    }
+    allow
+}
+
 #[async_trait]
 impl Provider for Claude {
     fn id(&self) -> &'static str {
@@ -18,7 +32,8 @@ impl Provider for Claude {
     }
 
     async fn run(&self, r: RunRequest) -> Result<RunOutcome> {
-        // Headless runs load only the bridge (--strict-mcp-config) for fast startup independent of the user's other MCP servers.
+        // Without `mcp_servers`, headless runs load only the bridge (--strict-mcp-config) for fast startup
+        // independent of the user's other MCP servers. With it, the user's servers load and the listed ones are allowed.
         let cfg = r.project.join(".crewup/mcp/claude.json");
         merge_mcp_json(&cfg, serde_json::json!({"type": "http", "url": r.mcp_url}))?;
         let sid = r
@@ -31,33 +46,30 @@ impl Provider for Claude {
             .arg(&r.prompt)
             .args(["--output-format", "json"])
             .arg("--mcp-config")
-            .arg(&cfg)
-            .arg("--strict-mcp-config")
-            // User-level permissions and hooks, such as those that rewrite commands, can conflict with the allowlist.
-            .args(["--setting-sources", "project,local"]);
+            .arg(&cfg);
+        if r.mcp_servers.is_empty() {
+            c.arg("--strict-mcp-config");
+        }
+        // User-level permissions and hooks, such as those that rewrite commands, can conflict with the allowlist,
+        // so user settings (and with them user plugins) load only when the user opts in.
+        c.args([
+            "--setting-sources",
+            if r.user_settings {
+                "user,project,local"
+            } else {
+                "project,local"
+            },
+        ]);
         if r.session.is_some() {
             c.args(["--resume", &sid]);
         } else {
             c.args(["--session-id", &sid]);
         }
-        match r.permissions {
-            Permissions::Workspace => {
-                c.args([
-                    "--permission-mode",
-                    "acceptEdits",
-                    "--allowedTools",
-                    "mcp__crewup",
-                ]);
-            }
-            Permissions::WorkspaceShell => {
-                let mut allow = vec!["mcp__crewup".to_string()];
-                allow.extend(r.shell_allow.iter().map(|x| format!("Bash({x}:*)")));
-                c.args(["--permission-mode", "acceptEdits", "--allowedTools"])
-                    .arg(allow.join(","));
-            }
-            Permissions::Full => {
-                c.arg("--dangerously-skip-permissions");
-            }
+        if r.permissions == Permissions::Full {
+            c.arg("--dangerously-skip-permissions");
+        } else {
+            c.args(["--permission-mode", "acceptEdits", "--allowedTools"])
+                .arg(allowed_tools(&r).join(","));
         }
         let e = exec(c, &r.log, r.timeout, &r.cancel).await?;
         let v: serde_json::Value = serde_json::from_str(e.stdout.trim()).unwrap_or_default();
@@ -89,5 +101,44 @@ impl Provider for Claude {
             exit: e.exit,
             note,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(permissions: Permissions, mcp_servers: &[&str]) -> RunRequest {
+        RunRequest {
+            project: PathBuf::new(),
+            prompt: String::new(),
+            session: None,
+            timeout: Duration::from_secs(1),
+            permissions,
+            shell_allow: vec!["git".into()],
+            mcp_servers: mcp_servers.iter().map(|s| s.to_string()).collect(),
+            user_settings: false,
+            mcp_url: String::new(),
+            log: PathBuf::new(),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[test]
+    fn allowed_tools_include_listed_servers_and_skills() {
+        assert_eq!(
+            allowed_tools(&req(Permissions::Workspace, &[])),
+            ["mcp__crewup", "Skill"]
+        );
+        assert_eq!(
+            allowed_tools(&req(Permissions::WorkspaceShell, &["github", "context7"])),
+            [
+                "mcp__crewup",
+                "mcp__github",
+                "mcp__context7",
+                "Skill",
+                "Bash(git:*)"
+            ]
+        );
     }
 }
