@@ -36,9 +36,8 @@ fn home_shows_composer_and_lists() {
     let a = st
         .create_topic("Refactor store locks", "claude", 30)
         .unwrap();
-    st.post(a, "claude", "human", "Keep the old lock table or migrate?")
+    st.ask_human(a, "claude", "Keep the old lock table or migrate?")
         .unwrap();
-    st.set_topic_status(a, TopicStatus::WaitingHuman).unwrap();
     let b = st.create_topic("Release workflow", "claude", 30).unwrap();
     st.run_start(b, "codex", 0, "", 0).unwrap();
     let text = screen(&mut app, &mut term);
@@ -92,21 +91,110 @@ fn job_shows_messages_sidebar_and_composer() {
             "@codex also rate-limit verify",
         ],
     );
+    // Messenger layout: the user's message sits right of the agent's.
+    let col = |needle: &str| {
+        text.lines()
+            .find_map(|l| l.find(needle).map(|b| l[..b].chars().count()))
+            .unwrap_or_else(|| panic!("missing: {needle}"))
+    };
+    assert!(col("Add 2FA to the login page") > col("Taking #1. Locking src/auth/**.") + 20);
+}
+
+#[test]
+fn working_agents_show_without_the_sidebar() {
+    let (mut app, st, _) = setup("working");
+    let mut term = Terminal::new(TestBackend::new(80, 30)).unwrap();
+    let t = st.create_topic("x", "claude", 30).unwrap();
+    st.run_start(t, "codex", 0, "", 0).unwrap();
+    app.refresh().unwrap();
+    app.open(t);
+    let text = screen(&mut app, &mut term);
+    has(&text, &["codex is working…", " working"]);
+    assert!(!text.contains("● open"), "the header says working instead");
+}
+
+#[test]
+fn long_composer_text_wraps_and_keeps_the_cursor_in_view() {
+    let (mut app, st, mut term) = setup("wrap");
+    let t = st.create_topic("x", "claude", 30).unwrap();
+    app.refresh().unwrap();
+    app.open(t);
+    app.text = format!("{}END", "abcdefghij".repeat(40));
+    let text = screen(&mut app, &mut term);
+    has(&text, &["END█"]);
+    let rows = app.composer_lines(130, usize::MAX);
+    assert!(rows.len() >= 4, "400 columns wrap onto several rows");
+    assert!(
+        rows.iter().all(|l| l.width() <= 130 - 6),
+        "rows fit inside the box"
+    );
+    let tail = app.composer_lines(130, 2);
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[1], rows[rows.len() - 1], "the cursor row is kept");
+
+    app.view = View::Home;
+    app.text = format!("{}HOME", "klmnopqrst".repeat(40));
+    has(&screen(&mut app, &mut term), &["HOME█"]);
+}
+
+#[test]
+fn scrolling_up_stops_at_the_oldest_message() {
+    let (mut app, st, mut term) = setup("scroll");
+    let t = st.create_topic("x", "claude", 30).unwrap();
+    for i in 0..30 {
+        st.post(t, "codex", "claude", &format!("message number {i}"))
+            .unwrap();
+    }
+    app.refresh().unwrap();
+    app.open(t);
+    app.scroll = 10_000;
+    let text = screen(&mut app, &mut term);
+    has(&text, &["message number 0 "]);
+    let max = app.scroll;
+    assert!(max > 0 && max < 10_000, "scroll is clamped: {max}");
+    // The screen stays full: messages after the top one are still shown.
+    has(&text, &["message number 5 "]);
+    app.scroll += 5;
+    screen(&mut app, &mut term);
+    assert_eq!(app.scroll, max, "extra Up presses do not pile up");
+}
+
+#[test]
+fn selected_rows_use_dark_text() {
+    let (mut app, st, mut term) = setup("select");
+    let t = st
+        .create_topic("Refactor store locks", "claude", 30)
+        .unwrap();
+    st.ask_human(t, "claude", "Keep the old lock table?")
+        .unwrap();
+    app.refresh().unwrap();
+    app.view = View::Picker;
+    let text = screen(&mut app, &mut term);
+    let (y, line) = text
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("#1   Refactor store locks"))
+        .unwrap();
+    let x = line
+        .find("Refactor")
+        .map(|b| line[..b].chars().count())
+        .unwrap();
+    let cell = &term.backend().buffer()[(x as u16, y as u16)];
+    assert_eq!(cell.bg, draw::SELECT_BG, "row {y}: {line}\n{text}");
+    assert_eq!(cell.fg, BG);
 }
 
 #[test]
 fn questions_queue_and_answer_selection() {
     let (mut app, st, mut term) = setup("ask");
     let t = st.create_topic("Add 2FA", "claude", 30).unwrap();
-    st.post(
+    st.ask_human(
         t,
         "codex",
-        "human",
         "Rate limit per account or per IP?\n1. Per account\n2. Per IP",
     )
     .unwrap();
-    st.post(t, "agy", "human", "Show a QR fallback?").unwrap();
-    st.set_topic_status(t, TopicStatus::WaitingHuman).unwrap();
+    st.ask_human(t, "agy", "Show a QR fallback?").unwrap();
     app.refresh().unwrap();
     app.open(t);
     let text = screen(&mut app, &mut term);
@@ -135,19 +223,30 @@ fn questions_queue_and_answer_selection() {
 }
 
 #[test]
+fn status_post_after_question_keeps_the_question() {
+    let (mut app, st, mut term) = setup("status");
+    let t = st.create_topic("Rename leftovers", "claude", 30).unwrap();
+    st.ask_human(t, "claude", "Delete the old config?\n1. Yes\n2. No")
+        .unwrap();
+    st.post(t, "claude", "human", "Asked the user; waiting.")
+        .unwrap();
+    app.refresh().unwrap();
+    app.open(t);
+    let qs = app.open_questions(t);
+    assert_eq!(qs.len(), 1);
+    assert!(qs[0].body.starts_with("Delete the old config?"));
+    let text = screen(&mut app, &mut term);
+    has(&text, &["claude asks", "1. Yes", "2. No"]);
+}
+
+#[test]
 fn picker_groups_filter_and_preview() {
     let (mut app, st, mut term) = setup("pick");
     let w = st
         .create_topic("Add 2FA to the login page", "claude", 30)
         .unwrap();
-    st.post(
-        w,
-        "claude",
-        "human",
-        "Lock the account or ship recovery codes?",
-    )
-    .unwrap();
-    st.set_topic_status(w, TopicStatus::WaitingHuman).unwrap();
+    st.ask_human(w, "claude", "Lock the account or ship recovery codes?")
+        .unwrap();
     let r = st.create_topic("Release workflow", "claude", 30).unwrap();
     let s = st
         .create_topic("Refactor store locks", "claude", 30)
@@ -197,4 +296,48 @@ fn bell_rings_when_a_topic_starts_waiting() {
     app.refresh().unwrap();
     assert!(app.bell());
     assert!(!app.bell(), "rings once per change");
+}
+
+#[tokio::test]
+async fn slash_opens_a_filtered_command_menu() {
+    let (mut app, st, mut term) = setup("slash");
+    let t = st.create_topic("x", "claude", 30).unwrap();
+    app.refresh().unwrap();
+    app.open(t);
+    let none = KeyModifiers::NONE;
+    assert!(app.edit(KeyCode::Char('/'), none));
+    let text = screen(&mut app, &mut term);
+    has(
+        &text,
+        &["/stop", "/budget N", "/live", "/jobs", "Tab complete"],
+    );
+    assert!(app.hits.iter().any(|(_, h)| *h == Hit::Command(0)));
+
+    // Typing filters; Tab completes a command that takes an argument.
+    app.edit(KeyCode::Char('b'), none);
+    assert_eq!(app.command_menu().len(), 1);
+    assert!(app.key_menu(KeyCode::Tab, none).await);
+    assert_eq!(app.text, "/budget ");
+    assert!(
+        app.command_menu().is_empty(),
+        "menu closes once an argument starts"
+    );
+
+    // Enter runs a command without an argument.
+    app.text = "/li".into();
+    assert!(app.key_menu(KeyCode::Enter, none).await);
+    assert!(app.live);
+    assert!(app.text.is_empty());
+
+    // On home, /jobs opens the picker.
+    app.view = View::Home;
+    app.text = "/".into();
+    has(&screen(&mut app, &mut term), &["/jobs", "/help"]);
+    assert!(app.key_menu(KeyCode::Enter, none).await);
+    assert_eq!(app.view, View::Picker);
+
+    // Text that is not a bare `/prefix` keeps the menu closed.
+    app.view = View::Home;
+    app.text = "/src/main.rs is broken".into();
+    assert!(app.command_menu().is_empty());
 }

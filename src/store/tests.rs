@@ -123,3 +123,39 @@ fn latest_unfinished_skips_done_topics() {
     s.set_topic_status(a, TopicStatus::Stopped).unwrap();
     assert_eq!(s.latest_unfinished().unwrap(), Some(a));
 }
+
+fn question_flags(c: &Connection) -> Vec<bool> {
+    c.prepare("SELECT question FROM messages ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn migrate_adds_question_flag_to_old_databases() {
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE agents(id TEXT PRIMARY KEY, provider TEXT NOT NULL);
+        INSERT INTO agents VALUES('claude','claude');
+        CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, topic INTEGER NOT NULL, sender TEXT NOT NULL,
+          recipient TEXT NOT NULL, body TEXT NOT NULL, ts INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO messages(topic,sender,recipient,body) VALUES
+          (1,'claude','human','which one?'), (1,'claude','human','DONE: ok'), (1,'claude','all','hi');",
+    )
+    .unwrap();
+    migrate(&c).unwrap();
+    // A second run must be a no-op.
+    migrate(&c).unwrap();
+    assert_eq!(question_flags(&c), [true, false, false]);
+}
+
+#[test]
+fn only_ask_human_marks_a_question() {
+    let s = Store::memory();
+    let t = s.create_topic("x", "claude", 30).unwrap();
+    s.ask_human(t, "claude", "which one?").unwrap();
+    s.post(t, "claude", "human", "status").unwrap();
+    assert_eq!(question_flags(&s.c()), [true, false]);
+}

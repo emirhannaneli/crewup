@@ -122,7 +122,9 @@ impl Store {
         })
     }
     pub fn ask_human(&self, topic: i64, agent: &str, question: &str) -> Result<()> {
-        self.post(topic, agent, "human", question)?;
+        let id = self.post(topic, agent, "human", question)?;
+        self.c()
+            .execute("UPDATE messages SET question=1 WHERE id=?1", [id])?;
         self.set_topic_status(topic, TopicStatus::WaitingHuman)
     }
     pub fn topic_done(&self, topic: i64, agent: &str, summary: &str) -> Result<()> {

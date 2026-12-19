@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 mod draw;
 mod input;
+mod markdown;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +38,31 @@ const CYAN: Color = Color::Rgb(86, 182, 194);
 const GREEN: Color = Color::Rgb(152, 195, 121);
 const RED: Color = Color::Rgb(240, 128, 138);
 const BUDGETS: [i64; 5] = [10, 20, 30, 60, 100];
+
+/// A slash command offered by the `/` menu.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Command {
+    name: &'static str,
+    /// Argument hint; a command with one is completed, not run, from the menu.
+    arg: &'static str,
+    help: &'static str,
+}
+const fn cmd(name: &'static str, arg: &'static str, help: &'static str) -> Command {
+    Command { name, arg, help }
+}
+const HOME_COMMANDS: &[Command] = &[
+    cmd("jobs", "", "open the job picker"),
+    cmd("help", "", "show keys and commands"),
+];
+const JOB_COMMANDS: &[Command] = &[
+    cmd("stop", "", "stop this job"),
+    cmd("resume", "[N]", "resume, optionally with N more turns"),
+    cmd("budget", "N", "resume with N more turns"),
+    cmd("live", "", "toggle the live agent log"),
+    cmd("new", "", "go home to start a new job"),
+    cmd("jobs", "", "open the job picker"),
+    cmd("help", "", "show keys and commands"),
+];
 
 pub fn agent_color(a: &str) -> Color {
     match a {
@@ -61,6 +87,8 @@ enum Hit {
     Open(i64),
     Tab(usize),
     Option(usize),
+    /// A row of the `/` command menu.
+    Command(usize),
     Key(KeyCode, KeyModifiers),
 }
 
@@ -91,6 +119,8 @@ struct App {
     q_tab: usize,
     q_pick: usize,
     q_hidden: bool,
+    /// Selected row of the `/` command menu.
+    cmd_sel: usize,
     scroll: usize,
     live: bool,
     topics: Vec<Topic>,
@@ -131,6 +161,7 @@ impl App {
             q_tab: 0,
             q_pick: 0,
             q_hidden: false,
+            cmd_sel: 0,
             scroll: 0,
             live: false,
             topics: vec![],
@@ -175,6 +206,24 @@ impl App {
     }
     fn topic(&self, id: i64) -> Option<&Topic> {
         self.topics.iter().find(|t| t.id == id)
+    }
+    /// Commands matching the composer while it holds a bare `/prefix`, in menu order.
+    fn command_menu(&self) -> Vec<Command> {
+        let Some(prefix) = self.text.strip_prefix('/') else {
+            return vec![];
+        };
+        if prefix.contains(char::is_whitespace) {
+            return vec![];
+        }
+        let all = match self.view {
+            View::Home => HOME_COMMANDS,
+            View::Job(_) => JOB_COMMANDS,
+            View::Picker => &[],
+        };
+        all.iter()
+            .filter(|c| c.name.starts_with(prefix))
+            .copied()
+            .collect()
     }
     fn open_questions(&self, id: i64) -> &[Question] {
         self.questions.get(&id).map(Vec::as_slice).unwrap_or(&[])
@@ -275,17 +324,15 @@ impl App {
     }
 }
 
-/// Questions the agents asked the user and the user has not answered yet: the newest message
-/// per agent to `human`, until a later message from the user addresses that agent (or `all`).
+/// Questions the agents asked the user and the user has not answered yet: the newest `ask_human`
+/// question per agent, until a later message from the user addresses that agent (or `all`).
+/// Plain posts to `human` are status reports and never replace a question.
 fn unanswered(msgs: &[Msg]) -> Vec<Question> {
     let mut out: Vec<Question> = vec![];
     for m in msgs {
         if m.sender == "you" {
             out.retain(|q| q.agent != m.recipient && m.recipient != "all");
-        } else if m.recipient == "human"
-            && AGENTS.contains(&m.sender.as_str())
-            && !m.body.starts_with("DONE:")
-        {
+        } else if m.question && AGENTS.contains(&m.sender.as_str()) {
             out.retain(|q| q.agent != m.sender);
             out.push(Question {
                 agent: m.sender.clone(),

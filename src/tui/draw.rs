@@ -5,8 +5,80 @@ use ratatui::layout::Margin;
 use ratatui::widgets::Padding;
 
 const KEY_FG: Color = Color::Rgb(230, 233, 239);
-const SELECT_BG: Color = Color::Rgb(230, 233, 239);
+pub(super) const SELECT_BG: Color = Color::Rgb(230, 233, 239);
 const DASH: Color = Color::Rgb(58, 65, 80);
+/// Chat bubbles: the user's on the right, everyone else's on the left.
+const MINE_BG: Color = Color::Rgb(40, 50, 68);
+const THEIRS_BG: Color = Color::Rgb(30, 34, 42);
+
+/// One chat message, messenger style: the user's bubble sits on the right, an agent's on the
+/// left, and system notices are centered without a bubble.
+fn chat_bubble(m: &Msg, width: usize) -> Vec<Line<'static>> {
+    if m.sender == "system" {
+        return wrap(&m.body, width.saturating_sub(8))
+            .into_iter()
+            .map(|l| Line::from(dim(l)).alignment(ratatui::layout::Alignment::Center))
+            .collect();
+    }
+    let mine = m.sender == "you";
+    let bg = if mine { MINE_BG } else { THEIRS_BG };
+    // A bubble takes at most 3/4 of the width, with one column of padding on each side.
+    let max_inner = (width * 3 / 4).saturating_sub(2).max(8);
+    let body = markdown::render(&m.body, max_inner, Style::new().fg(FG));
+    let row_w = |r: &[Span<'static>]| r.iter().map(|s| cols(&s.content)).sum::<usize>();
+    let head = vec![
+        sp(m.sender.clone(), agent_color(&m.sender)),
+        dim(format!(" → {}", m.recipient)),
+        dim(format!("  {}", hhmm(m.ts))),
+    ];
+    let head_w: usize = head.iter().map(|s| cols(&s.content)).sum();
+    let inner = body.iter().map(|r| row_w(r)).max().unwrap_or(0).max(head_w);
+    let indent = if mine {
+        width.saturating_sub(inner + 2)
+    } else {
+        0
+    };
+    let pad = |spans: Vec<Span<'static>>, used: usize| {
+        let mut v = vec![Span::raw(" ".repeat(indent)), Span::raw(" ")];
+        v.extend(spans);
+        v.push(Span::raw(" ".repeat(inner - used + 1)));
+        Line::from(
+            v.into_iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    // Code keeps its own background inside the bubble.
+                    if i == 0 || s.style.bg.is_some() {
+                        s
+                    } else {
+                        Span::styled(s.content, s.style.bg(bg))
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut out = vec![pad(head, head_w)];
+    for r in body {
+        let w = row_w(&r);
+        out.push(pad(r, w));
+    }
+    out
+}
+
+/// A list row. On the selected row every span turns dark, because span colors would
+/// otherwise override the row style and leave light text on the light highlight.
+fn list_row(spans: Vec<Span<'static>>, selected: bool) -> Line<'static> {
+    if !selected {
+        return Line::from(spans);
+    }
+    let st = Style::new().bg(SELECT_BG).fg(BG);
+    Line::from(
+        spans
+            .into_iter()
+            .map(|s| Span::styled(s.content, s.style.patch(st)))
+            .collect::<Vec<_>>(),
+    )
+    .style(st)
+}
 
 fn sp(t: impl Into<String>, c: Color) -> Span<'static> {
     Span::styled(t.into(), Style::new().fg(c))
@@ -59,6 +131,35 @@ fn wrap(text: &str, w: usize) -> Vec<String> {
         out.push(String::new());
     }
     out
+}
+/// Split styled spans into rows of at most `w` columns, cutting at any character so typed text
+/// (and the cursor at its end) stays where it is as rows fill up.
+fn hard_wrap(spans: Vec<Span<'static>>, w: usize) -> Vec<Vec<Span<'static>>> {
+    let mut rows = vec![vec![]];
+    let mut used = 0;
+    for s in spans {
+        let mut chars = s.content.chars().peekable();
+        while chars.peek().is_some() {
+            if used == w {
+                rows.push(vec![]);
+                used = 0;
+            }
+            let chunk: String = chars.by_ref().take(w - used).collect();
+            used += cols(&chunk);
+            if let Some(r) = rows.last_mut() {
+                r.push(Span::styled(chunk, s.style));
+            }
+        }
+    }
+    rows
+}
+/// A spinner frame that advances with the clock (the TUI redraws every 150 ms).
+fn spinner() -> &'static str {
+    const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    FRAMES[(ms / 150) as usize % FRAMES.len()]
 }
 fn hhmm(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)
@@ -264,32 +365,99 @@ impl App {
         inner
     }
 
-    /// Composer text with a prompt and a cursor. A leading `@agent` keeps the agent's colour.
-    fn composer_lines(&self, placeholder: &str) -> Vec<Line<'static>> {
+    /// Composer text with a prompt and a cursor, wrapped to a box `width` columns wide (borders
+    /// and padding included). A leading `@agent` keeps the agent's colour. Only the last `rows`
+    /// lines are returned, so the cursor stays in view.
+    pub(super) fn composer_lines(&self, width: u16, rows: usize) -> Vec<Line<'static>> {
+        // Borders (2), padding (4) and the "> " prompt (2).
+        let w = (width as usize).saturating_sub(8).max(1);
         let mut out = vec![];
         let parts: Vec<&str> = self.text.split('\n').collect();
         for (i, p) in parts.iter().enumerate() {
-            let mut l = vec![if i == 0 { dim("> ") } else { dim("  ") }];
+            let mut segs: Vec<Span<'static>> = vec![];
             let (mention, rest) = match p.strip_prefix('@').and_then(|r| r.split_once(' ')) {
                 Some((a, rest)) if AGENTS.contains(&a) => (Some(a), rest),
                 _ => (None, *p),
             };
             if let Some(a) = mention {
-                l.push(sp(format!("@{a}"), agent_color(a)));
-                l.push(sp(" ", FG));
+                segs.push(sp(format!("@{a}"), agent_color(a)));
+                segs.push(sp(" ", FG));
             }
-            l.push(sp(rest.to_string(), FG));
+            segs.push(sp(rest.to_string(), FG));
             if i + 1 == parts.len() {
-                if self.text.is_empty() && !placeholder.is_empty() {
-                    l.push(Span::styled("█", Style::new().fg(KEY_FG)));
-                    l.push(dim(format!(" {placeholder}")));
-                } else {
-                    l.push(Span::styled("█", Style::new().fg(KEY_FG)));
-                }
+                segs.push(Span::styled("█", Style::new().fg(KEY_FG)));
             }
-            out.push(Line::from(l));
+            for (j, row) in hard_wrap(segs, w).into_iter().enumerate() {
+                let lead = if i == 0 && j == 0 { "> " } else { "  " };
+                let mut l = vec![dim(lead)];
+                l.extend(row);
+                out.push(Line::from(l));
+            }
         }
-        out
+        let skip = out.len().saturating_sub(rows);
+        out.split_off(skip)
+    }
+
+    /// The `/` command menu, drawn over the screen next to the composer: above it when there is
+    /// room inside `area`, below it otherwise.
+    fn draw_command_menu(&mut self, f: &mut Frame, composer: Rect, area: Rect) {
+        let menu = self.command_menu();
+        if menu.is_empty() {
+            return;
+        }
+        let sel = self.cmd_sel.min(menu.len() - 1);
+        let h = menu.len() as u16 + 2;
+        let y = if composer.y >= area.y + h {
+            composer.y - h
+        } else {
+            composer.bottom().min(area.bottom().saturating_sub(h))
+        };
+        let r = Rect::new(composer.x, y, composer.width, h.min(area.bottom() - y));
+        let name_w = menu
+            .iter()
+            .map(|c| cols(c.name) + cols(c.arg) + 2)
+            .max()
+            .unwrap_or(0);
+        let inner_w = r.width.saturating_sub(2) as usize;
+        let lines: Vec<Line<'static>> = menu
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let head = format!(" /{} {}", c.name, c.arg);
+                let pad = " ".repeat((name_w + 2).saturating_sub(cols(&head)));
+                let used = cols(&head) + pad.len();
+                let help = fit(c.help, inner_w.saturating_sub(used + 1));
+                let tail = " ".repeat(inner_w.saturating_sub(used + cols(&help)));
+                list_row(
+                    vec![bold(head, WHITE), sp(pad, FG), dim(help), sp(tail, FG)],
+                    i == sel,
+                )
+            })
+            .collect();
+        f.render_widget(Clear, r);
+        f.render_widget(
+            Paragraph::new(lines)
+                .style(Style::new().bg(BG).fg(FG))
+                .block(
+                    Block::bordered()
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::new().fg(RULE))
+                        .title_bottom(
+                            Line::from(dim(" ↑↓ select · Enter run · Tab complete · Esc "))
+                                .right_aligned(),
+                        ),
+                ),
+            r,
+        );
+        for i in 0..menu.len() as u16 {
+            let row = r.y + 1 + i;
+            if row + 1 < r.bottom() {
+                self.hits.push((
+                    Rect::new(r.x + 1, row, r.width.saturating_sub(2), 1),
+                    Hit::Command(i as usize),
+                ));
+            }
+        }
     }
 
     // ---- home ----
@@ -327,7 +495,7 @@ impl App {
             .filter(|t| t.status == TopicStatus::Open && !self.needs_user(t))
             .cloned()
             .collect();
-        let lines = self.text.split('\n').count() as u16;
+        let lines = self.composer_lines(inner.width, usize::MAX).len() as u16;
         let comp_h = (lines + 4).clamp(6, 10);
         let section = |n: usize| if n == 0 { 0 } else { 2 + n.min(5) as u16 + 1 };
         let list_h = section(waiting.len()) + section(running.len());
@@ -358,7 +526,7 @@ impl App {
             inner.width,
             comp_h.min(inner.bottom().saturating_sub(y)),
         );
-        let body_lines = self.composer_lines("");
+        let body_lines = self.composer_lines(crect.width, crect.height.saturating_sub(4) as usize);
         let e = Edges {
             border: KEY_FG,
             title: vec![bold(" new job ", WHITE)],
@@ -371,6 +539,7 @@ impl App {
             bottom_right: hints,
         };
         self.boxed(f, crect, e, body_lines);
+        let menu_at = crect;
         y = crect.bottom() + 2;
 
         let times = self.times.clone();
@@ -433,12 +602,7 @@ impl App {
                     FG,
                 ));
                 l.push(dim(right));
-                let style = if selected {
-                    Style::new().bg(SELECT_BG).fg(BG)
-                } else {
-                    Style::new()
-                };
-                f.render_widget(Paragraph::new(Line::from(l)).style(style), rr);
+                f.render_widget(Paragraph::new(list_row(l, selected)), rr);
                 app.hits.push((rr, Hit::Open(t.id)));
                 *y += 1;
             }
@@ -460,6 +624,8 @@ impl App {
             &running,
             true,
         );
+        // Drawn last so it covers the job lists and its rows win clicks.
+        self.draw_command_menu(f, menu_at, body);
 
         let mut bar = Bar::new();
         bar.chip("Ctrl+R", "resume a job", ctrl('r'))
@@ -489,6 +655,9 @@ impl App {
                 ),
                 RED,
             ),
+            TopicStatus::Open if self.working.contains_key(&t.id) => {
+                sp(format!("{} working", spinner()), GREEN)
+            }
             TopicStatus::Open => sp("● open", GREEN),
             TopicStatus::WaitingHuman => sp("‖ waiting for you", RED),
             TopicStatus::BudgetExhausted => sp("! out of turns", RED),
@@ -511,14 +680,14 @@ impl App {
         );
 
         let questioning = !qs.is_empty() && !self.q_hidden;
-        let lines = self.text.split('\n').count() as u16;
+        let inner = body.inner(Margin::new(2, 0));
         let box_h = if questioning {
             self.question_height(&qs, body.width.saturating_sub(8) as usize)
                 .min(body.height * 2 / 3)
         } else {
-            (lines + 4).max(5)
+            let lines = self.composer_lines(inner.width, usize::MAX).len() as u16;
+            (lines + 4).clamp(5, (body.height / 2).max(5))
         };
-        let inner = body.inner(Margin::new(2, 0));
         let v = Layout::vertical([
             Constraint::Min(3),
             Constraint::Length(1),
@@ -534,6 +703,22 @@ impl App {
         self.draw_messages(f, h[0]);
         if wide {
             self.draw_sidebar(f, h[1], &t, !qs.is_empty());
+        }
+        // Who is working, right above the composer, at any width.
+        if let Some(who) = self.working.get(&t.id).filter(|w| !w.is_empty()) {
+            let mut l = vec![sp(format!("{} ", spinner()), GREEN)];
+            for (i, a) in who.iter().enumerate() {
+                if i > 0 {
+                    l.push(dim(", "));
+                }
+                l.push(bold(a.clone(), agent_color(a)));
+            }
+            l.push(dim(if who.len() == 1 {
+                " is working…"
+            } else {
+                " are working…"
+            }));
+            f.render_widget(Paragraph::new(Line::from(l)), v[1]);
         }
 
         if questioning {
@@ -568,7 +753,8 @@ impl App {
                     RED,
                 ));
             }
-            let body_lines = self.composer_lines("");
+            let body_lines =
+                self.composer_lines(v[2].width, v[2].height.saturating_sub(4) as usize);
             let e = Edges {
                 border: KEY_FG,
                 title,
@@ -576,6 +762,7 @@ impl App {
                 bottom_right: bar,
             };
             self.boxed(f, v[2], e, body_lines);
+            self.draw_command_menu(f, v[2], body);
         }
 
         // The question box carries its own hints, so the footer stays quiet there.
@@ -609,38 +796,17 @@ impl App {
                 lines.push(Line::from(dim("no agent is running")));
             }
         } else {
-            let bw = (r.width as usize).saturating_sub(25);
             for m in &self.msgs {
-                let who = if m.sender == "system" {
-                    vec![dim("system")]
-                } else {
-                    vec![
-                        sp(m.sender.clone(), agent_color(&m.sender)),
-                        dim(format!(" → {}", m.recipient)),
-                    ]
-                };
-                let wl: usize = who.iter().map(|s| cols(&s.content)).sum();
-                let body_style = if m.sender == "system" { DIM } else { FG };
-                for (i, b) in wrap(&m.body, bw).into_iter().enumerate() {
-                    let mut l = if i == 0 {
-                        let mut v = vec![dim(format!("{}  ", hhmm(m.ts)))];
-                        v.extend(who.clone());
-                        v.push(sp(" ".repeat(18usize.saturating_sub(wl)), FG));
-                        v
-                    } else {
-                        vec![sp(" ".repeat(25), FG)]
-                    };
-                    l.push(sp(b, body_style));
-                    lines.push(Line::from(l));
-                }
+                lines.extend(chat_bubble(m, r.width as usize));
                 lines.push(Line::default());
             }
             lines.pop();
         }
         let h = ma.height as usize;
-        let end = lines
-            .len()
-            .saturating_sub(self.scroll.min(lines.len().saturating_sub(1)));
+        // Stop once the oldest line reaches the top; clamping the stored value also keeps
+        // extra Up presses from piling up before Down responds.
+        self.scroll = self.scroll.min(lines.len().saturating_sub(h));
+        let end = lines.len() - self.scroll;
         let start = end.saturating_sub(h);
         let shown: Vec<Line> = lines[start..end].to_vec();
         f.render_widget(Paragraph::new(shown), ma);
@@ -772,7 +938,8 @@ impl App {
     fn question_height(&self, qs: &[Question], w: usize) -> u16 {
         let q = &qs[self.q_tab.min(qs.len() - 1)];
         let (body, opts) = Self::split_options(&q.body);
-        (4 + 2 + 1 + wrap(&body, w).len() + 1 + opts.len() + 1) as u16 + 1
+        let n = markdown::render(&body, w, Style::new()).len();
+        (4 + 2 + 1 + n + 1 + opts.len() + 1) as u16 + 1
     }
     fn draw_questions(&mut self, f: &mut Frame, r: Rect, qs: &[Question]) {
         let tab = self.q_tab.min(qs.len() - 1);
@@ -812,8 +979,8 @@ impl App {
             dim(format!(" · {}", age(q.ts, true))),
         ]));
         let inner_w = r.width.saturating_sub(6) as usize;
-        for l in wrap(&body, inner_w) {
-            lines.push(Line::from(sp(l, WHITE)));
+        for r in markdown::render(&body, inner_w, Style::new().fg(WHITE)) {
+            lines.push(Line::from(r));
         }
         lines.push(Line::default());
         let opt_y = lines.len() as u16;
@@ -1012,12 +1179,7 @@ impl App {
                 ));
                 line.push(sp(format!("{turns:<10}"), turns_c));
                 line.push(dim(format!("{when:>10}")));
-                let style = if sel {
-                    Style::new().bg(SELECT_BG).fg(BG)
-                } else {
-                    Style::new()
-                };
-                f.render_widget(Paragraph::new(Line::from(line)).style(style), rr);
+                f.render_widget(Paragraph::new(list_row(line, sel)), rr);
                 self.hits.push((rr, Hit::Open(t.id)));
                 y += 1;
             }

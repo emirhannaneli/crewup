@@ -3,7 +3,7 @@ use super::*;
 use crossterm::event::KeyEventKind;
 
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
-const HELP: &str = "Enter send · Tab lead/to · @agent · /stop /live /resume /budget N /new · Ctrl+R jobs · Ctrl+N new job · Ctrl+S stop · Ctrl+C quit";
+const HELP: &str = "Enter send · Tab lead/to · @agent · / commands (/stop /live /resume /budget N /new /jobs) · Ctrl+R jobs · Ctrl+N new job · Ctrl+S stop · Ctrl+C quit";
 
 impl App {
     /// Topics listed on the home screen, in drawing order.
@@ -50,12 +50,7 @@ impl App {
                     return Ok(None);
                 }
                 KeyCode::Char('r') => {
-                    if self.view != View::Picker {
-                        self.back = self.view;
-                        self.view = View::Picker;
-                    }
-                    self.filter.clear();
-                    self.pick = 0;
+                    self.open_picker();
                     return Ok(None);
                 }
                 KeyCode::Char('s') => {
@@ -88,8 +83,80 @@ impl App {
         Ok(None)
     }
 
+    fn open_picker(&mut self) {
+        if self.view != View::Picker {
+            self.back = self.view;
+            self.view = View::Picker;
+        }
+        self.filter.clear();
+        self.pick = 0;
+    }
+
+    /// Keys for the `/` command menu, shown while the composer holds a bare `/prefix`.
+    /// Returns true when the key was consumed.
+    pub(super) async fn key_menu(&mut self, code: KeyCode, m: KeyModifiers) -> bool {
+        let menu = self.command_menu();
+        if menu.is_empty() {
+            return false;
+        }
+        let sel = self.cmd_sel.min(menu.len() - 1);
+        match code {
+            KeyCode::Up => self.cmd_sel = sel.saturating_sub(1),
+            KeyCode::Down => self.cmd_sel = (sel + 1).min(menu.len() - 1),
+            KeyCode::Tab => self.text = format!("/{} ", menu[sel].name),
+            KeyCode::Enter if !m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                let c = menu[sel];
+                // A required argument has to be typed first; anything else runs now.
+                if c.arg.is_empty() || c.arg.starts_with('[') {
+                    self.run_command(c.name).await;
+                } else {
+                    self.text = format!("/{} ", c.name);
+                }
+            }
+            KeyCode::Esc => self.text.clear(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Run a slash command (without the leading `/`).
+    async fn run_command(&mut self, cmd: &str) {
+        self.text.clear();
+        self.cmd_sel = 0;
+        let (name, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
+        let job = match self.view {
+            View::Job(id) => Some(id),
+            _ => None,
+        };
+        match (name, job) {
+            ("jobs", _) => self.open_picker(),
+            ("help", _) => self.flash = HELP.into(),
+            ("new" | "home", _) => self.view = View::Home,
+            ("stop", Some(id)) => {
+                self.admin("stop", json!({"topic": id})).await;
+            }
+            ("live", Some(_)) => self.live = !self.live,
+            ("resume" | "budget", Some(id)) => {
+                let n = arg.trim().parse::<i64>().ok();
+                self.admin("resume", json!({"topic": id, "budget": n}))
+                    .await;
+            }
+            (other, _) => {
+                let names: Vec<&str> = match self.view {
+                    View::Job(_) => JOB_COMMANDS,
+                    _ => HOME_COMMANDS,
+                }
+                .iter()
+                .map(|c| c.name)
+                .collect();
+                self.flash = format!("unknown command /{other} ({})", names.join(", "));
+            }
+        }
+    }
+
     /// Edit the composer text. Returns true when the key was consumed.
-    fn edit(&mut self, code: KeyCode, m: KeyModifiers) -> bool {
+    pub(super) fn edit(&mut self, code: KeyCode, m: KeyModifiers) -> bool {
+        self.cmd_sel = 0;
         match code {
             KeyCode::Char(c) if !m.contains(CTRL) && !m.contains(KeyModifiers::ALT) => {
                 self.text.push(c);
@@ -108,6 +175,9 @@ impl App {
     }
 
     async fn key_home(&mut self, code: KeyCode, m: KeyModifiers) {
+        if self.key_menu(code, m).await {
+            return;
+        }
         let ids = self.home_ids();
         match code {
             KeyCode::Tab => self.lead = (self.lead + 1) % AGENTS.len(),
@@ -153,6 +223,9 @@ impl App {
         if !qs.is_empty() && !self.q_hidden {
             return self.key_question(id, &qs, code, m).await;
         }
+        if self.key_menu(code, m).await {
+            return;
+        }
         match code {
             KeyCode::Up => self.scroll += 1,
             KeyCode::Down => self.scroll = self.scroll.saturating_sub(1),
@@ -183,25 +256,7 @@ impl App {
             return;
         }
         if let Some(cmd) = text.strip_prefix('/') {
-            self.text.clear();
-            let (name, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
-            match name {
-                "stop" => {
-                    self.admin("stop", json!({"topic": id})).await;
-                }
-                "live" => self.live = !self.live,
-                "resume" | "budget" => {
-                    let n = arg.trim().parse::<i64>().ok();
-                    self.admin("resume", json!({"topic": id, "budget": n}))
-                        .await;
-                }
-                "new" | "home" => self.view = View::Home,
-                other => {
-                    self.flash =
-                        format!("unknown command /{other} (stop, live, resume, budget N, new)")
-                }
-            }
-            return;
+            return self.run_command(cmd).await;
         }
         let (to, body) = match text.strip_prefix('@').and_then(|r| r.split_once(' ')) {
             Some((a, b)) if AGENTS.contains(&a) => (a.to_string(), b.trim().to_string()),
@@ -343,6 +398,10 @@ impl App {
                 }
             }
             Hit::Tab(i) => self.switch_tab(i),
+            Hit::Command(i) => {
+                self.cmd_sel = i;
+                self.key_menu(KeyCode::Enter, KeyModifiers::NONE).await;
+            }
             Hit::Option(i) => {
                 self.q_pick = i;
                 let qs = self.open_questions(self.job().map_or(0, |t| t.id)).to_vec();

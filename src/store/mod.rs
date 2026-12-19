@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS topics(id INTEGER PRIMARY KEY AUTOINCREMENT, title TE
   status TEXT NOT NULL DEFAULT 'open', budget INTEGER NOT NULL, spent INTEGER NOT NULL DEFAULT 0,
   idle_nudged INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT (unixepoch()));
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, topic INTEGER NOT NULL, sender TEXT NOT NULL,
-  recipient TEXT NOT NULL, body TEXT NOT NULL, ts INTEGER NOT NULL DEFAULT (unixepoch()));
+  recipient TEXT NOT NULL, body TEXT NOT NULL, ts INTEGER NOT NULL DEFAULT (unixepoch()),
+  question INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS messages_topic ON messages(topic, id);
 CREATE TABLE IF NOT EXISTS reads(agent TEXT NOT NULL, topic INTEGER NOT NULL, last_read INTEGER NOT NULL DEFAULT 0,
   nudged INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(agent, topic));
@@ -93,6 +94,8 @@ pub struct Msg {
     pub recipient: String,
     pub body: String,
     pub ts: i64,
+    /// Sent with `ask_human`: the user is expected to answer it.
+    pub question: bool,
 }
 #[derive(Serialize, Clone, Debug)]
 pub struct Task {
@@ -141,12 +144,30 @@ fn msg_row(r: &rusqlite::Row) -> rusqlite::Result<Msg> {
         recipient: r.get(3)?,
         body: r.get(4)?,
         ts: r.get(5)?,
+        question: r.get(6)?,
     })
 }
 /// Match messages sent directly to the agent or to everyone, excluding the agent's own messages.
 const FOR_AGENT: &str = "m.sender != ?1 AND (m.recipient = ?1 OR m.recipient = 'all')";
 const TOPIC_COLS: &str = "id,title,lead,status,budget,spent";
-const MSG_COLS: &str = "id,topic,sender,recipient,body,ts";
+const MSG_COLS: &str = "id,topic,sender,recipient,body,ts,question";
+
+/// Bring databases created by older versions up to `SCHEMA`.
+fn migrate(c: &Connection) -> Result<()> {
+    let has_question: bool = c.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='question'",
+        [],
+        |r| r.get::<_, i64>(0).map(|n| n > 0),
+    )?;
+    if !has_question {
+        c.execute_batch(
+            "ALTER TABLE messages ADD COLUMN question INTEGER NOT NULL DEFAULT 0;
+            UPDATE messages SET question=1 WHERE recipient='human' AND body NOT LIKE 'DONE:%'
+              AND sender IN (SELECT id FROM agents);",
+        )?;
+    }
+    Ok(())
+}
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -154,6 +175,7 @@ impl Store {
         c.pragma_update(None, "journal_mode", "WAL")?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
         c.execute_batch(SCHEMA)?;
+        migrate(&c)?;
         for a in AGENTS {
             c.execute(
                 "INSERT OR IGNORE INTO agents(id,provider) VALUES(?1,?1)",

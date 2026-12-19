@@ -159,11 +159,11 @@ impl Bridge {
         Ok(format!("locks released: {n}"))
     }
     #[tool(
-        description = "Ask the user for a decision. The topic enters the waiting state and the loop pauses."
+        description = "Ask the user for a decision. The topic enters the waiting state and the loop pauses. Make the question self-contained and put each choice on its own numbered line (\"1. ...\"); the UI shows them as options. This replaces the run's closing post."
     )]
     fn ask_human(&self, Parameters(p): Parameters<AskHuman>) -> Result<String, String> {
         e(self.store.ask_human(p.topic, &self.agent, &p.question))?;
-        Ok("question sent to the user. End this run.".into())
+        Ok("question sent to the user. End this run now; do not post again.".into())
     }
     #[tool(description = "Close the topic with a summary. Only the lead can do this.")]
     fn topic_done(&self, Parameters(p): Parameters<TopicDone>) -> Result<String, String> {

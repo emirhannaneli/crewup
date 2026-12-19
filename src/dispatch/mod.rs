@@ -198,7 +198,7 @@ impl Dispatcher {
         );
         tokio::spawn(async move {
             let prompt = format!(
-                "crewup: You have {n} new messages in \"{title}\" (topic {topic}). Read them with topic_read, do what is needed, post the result and stop."
+                "crewup: You have {n} new messages in \"{title}\" (topic {topic}). Read them with topic_read, do what is needed, post the result and stop. Write to the user in the language the user writes in."
             );
             let req = RunRequest {
                 project: me.project.clone(),
