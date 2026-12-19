@@ -7,4 +7,12 @@ permission = "workspace+shell"
 shell_allow = [
     "git",
     "cargo",
+    "ls",
+    "cat",
+    "rg",
+    "grep",
+    "find",
+    "head",
+    "tail",
+    "wc",
 ]
