@@ -321,9 +321,10 @@ async fn run_usage_is_recorded_per_agent() {
     );
     let ct = CancellationToken::new();
     tokio::spawn(d.clone().run_loop(ct.clone()));
-    let t = d.ask("x", None, None).unwrap();
+    // Two turns: one run each, with no idle nudge for the silent lead afterwards.
+    let t = d.ask("x", None, Some(2)).unwrap();
     st.post(t, "you", "codex", "you too").unwrap();
-    until(|| st.usage_by_agent(t).unwrap().len() == 2).await;
+    until(|| st.topic(t).unwrap().unwrap().status == TopicStatus::BudgetExhausted).await;
     let u = st.usage_by_agent(t).unwrap();
     assert_eq!(u[0], ("claude".to_string(), used(Some(0.5))));
     assert_eq!(u[1], ("codex".to_string(), used(None)));

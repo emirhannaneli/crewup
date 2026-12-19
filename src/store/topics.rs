@@ -79,6 +79,8 @@ impl Store {
                 params![from, topic],
             )?;
         }
+        drop(c);
+        self.touch();
         Ok(id)
     }
     pub fn messages(&self, topic: i64, since: i64) -> Result<Vec<Msg>> {

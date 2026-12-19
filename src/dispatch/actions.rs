@@ -6,13 +6,7 @@ impl Dispatcher {
     pub fn stop_topic(&self, topic: i64) -> Result<()> {
         let _g = self.gate();
         self.store.set_topic_status(topic, TopicStatus::Stopped)?;
-        for l in self
-            .live
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|l| l.topic == topic)
-        {
+        for l in self.live().values().filter(|l| l.topic == topic) {
             l.cancel.cancel();
         }
         self.store.release_locks_of(topic)
@@ -46,7 +40,9 @@ impl Dispatcher {
         }
         self.store.reset_silent_turns(topic)?;
         self.store.set_idle_nudged(topic, false)?;
-        self.store.set_topic_status(topic, TopicStatus::Open)
+        self.store.set_topic_status(topic, TopicStatus::Open)?;
+        self.store.touch();
+        Ok(())
     }
     /// A user message reopens waiting or completed topics. Stopped topics and those out of turns require `resume`.
     pub fn user_say(&self, topic: i64, to: &str, body: &str) -> Result<i64> {

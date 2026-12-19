@@ -131,7 +131,11 @@ impl Usage {
     }
 }
 
-pub struct Store(Mutex<Connection>);
+pub struct Store {
+    conn: Mutex<Connection>,
+    /// Signalled when a message is posted, so the dispatcher reacts at once instead of polling.
+    changed: tokio::sync::Notify,
+}
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Topic {
@@ -273,7 +277,20 @@ impl Store {
                 [a],
             )?;
         }
-        Ok(Self(Mutex::new(c)))
+        Ok(Self::with(c))
+    }
+    fn with(c: Connection) -> Self {
+        Self {
+            conn: Mutex::new(c),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+    /// Wake whoever waits in `changed()`. A wake-up with no waiter is kept for the next one.
+    pub fn touch(&self) {
+        self.changed.notify_one();
+    }
+    pub async fn changed(&self) {
+        self.changed.notified().await
     }
     #[cfg(test)]
     pub fn memory() -> Self {
@@ -283,10 +300,10 @@ impl Store {
             c.execute("INSERT INTO agents(id,provider) VALUES(?1,?1)", [a])
                 .unwrap();
         }
-        Self(Mutex::new(c))
+        Self::with(c)
     }
     fn c(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Recover from a crash by closing interrupted runs and resetting running agents to idle.

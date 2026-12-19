@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+/// Longest time between two ticks when nothing signals a change.
+const HEARTBEAT: Duration = Duration::from_secs(5);
 const NOT_INSTALLED: &str = "not installed";
 fn not_installed(agent: &str) -> String {
     format!("{NOT_INSTALLED}: `{agent}` was not found on PATH. Install it and restart crew.")
@@ -87,7 +89,13 @@ impl Dispatcher {
             if let Err(e) = self.tick() {
                 tracing::error!("tick: {e:#}");
             }
-            tokio::select! { _ = tokio::time::sleep(Duration::from_millis(250)) => {}, _ = shutdown.cancelled() => break }
+            // Wake on a new message or a finished run (both call `Store::touch`) or a user action.
+            // The heartbeat is only a safety net for state changed some other way.
+            tokio::select! {
+                _ = self.store.changed() => {}
+                _ = tokio::time::sleep(HEARTBEAT) => {}
+                _ = shutdown.cancelled() => break,
+            }
         }
         self.stop_all();
     }
@@ -300,6 +308,8 @@ impl Dispatcher {
                 tracing::error!("finish: {e:#}");
             }
             me.live().remove(&run);
+            // A free slot, a charged turn or a new status can let the next run start.
+            me.store.touch();
         });
         Ok(())
     }
