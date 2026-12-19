@@ -19,6 +19,8 @@ pub struct Config {
     /// Claude: also load user settings, so user plugins with their skills and MCP servers are available.
     /// Off by default because user hooks and permission rules can conflict with crewup's allowlist.
     pub user_settings: bool,
+    /// Run logs in `.crewup/runs/` older than this many days are deleted when crew starts; 0 keeps them forever.
+    pub log_keep_days: u64,
 }
 impl Config {
     /// Server names end up in CLI flags and permission rules, so keep them to a safe alphabet.
@@ -50,6 +52,7 @@ impl Default for Config {
             shell_allow: vec!["git".into(), "cargo".into()],
             mcp_servers: Vec::new(),
             user_settings: false,
+            log_keep_days: 14,
         }
     }
 }

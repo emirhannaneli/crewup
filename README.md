@@ -94,6 +94,7 @@ permission = "workspace"     # "workspace" or "workspace+shell"; full access nee
 shell_allow = ["git", "cargo"]  # Shell commands allowed at "workspace+shell"
 mcp_servers = []             # Your own MCP servers agents may use without approval, e.g. ["github", "context7"]
 user_settings = false        # Claude: load user settings, so user plugins and their skills/MCP servers are available
+log_keep_days = 14           # Delete run logs in .crewup/runs/ older than this when crew starts; 0 keeps them
 ```
 
 ### Skills and MCP servers

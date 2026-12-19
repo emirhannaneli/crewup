@@ -202,6 +202,26 @@ pub fn reap_orphans(runs_dir: &Path, names: &[&str]) -> usize {
     n
 }
 
+/// Delete run logs last written more than `max_age` ago; returns how many were removed.
+/// Runs in progress keep writing to their logs, so their modification time is always recent.
+pub fn prune_logs(runs_dir: &Path, max_age: Duration) -> usize {
+    let Ok(rd) = std::fs::read_dir(runs_dir) else {
+        return 0;
+    };
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(max_age) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
+        .filter(|e| {
+            e.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t < cutoff)
+        })
+        .filter(|e| std::fs::remove_file(e.path()).is_ok())
+        .count()
+}
+
 pub fn kill_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(p) = pid {
@@ -324,6 +344,32 @@ mod tests {
         );
         let _ = b.kill();
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn prune_logs_removes_only_old_logs() {
+        let dir = std::env::temp_dir().join(format!("crewup-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(10 * 86400);
+        for f in ["1.log", "2.log", "3.pid"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        for f in ["1.log", "3.pid"] {
+            std::fs::File::options()
+                .write(true)
+                .open(dir.join(f))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert_eq!(prune_logs(&dir, Duration::from_secs(7 * 86400)), 1);
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["2.log", "3.pid"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

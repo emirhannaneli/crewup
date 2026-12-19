@@ -67,6 +67,18 @@ impl Dispatcher {
             &["claude", "codex", "agy"],
         );
         let _ = self.store.recover();
+        if self.cfg.log_keep_days > 0 {
+            let n = crate::providers::prune_logs(
+                &self.project.join(".crewup/runs"),
+                Duration::from_secs(self.cfg.log_keep_days * 86_400),
+            );
+            if n > 0 {
+                tracing::info!(
+                    "deleted {n} run log(s) older than {} days",
+                    self.cfg.log_keep_days
+                );
+            }
+        }
         // Before the first tick, so an agent without a CLI never costs a turn.
         if let Err(e) = self.check_installed().await {
             tracing::error!("check_installed: {e:#}");
