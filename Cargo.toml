@@ -35,4 +35,4 @@ path = "src/main.rs"
 
 [[bin]]
 name = "crew"
-path = "src/main.rs"
+path = "src/bin/crew.rs"
