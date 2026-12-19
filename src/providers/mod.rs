@@ -163,6 +163,15 @@ pub async fn exec(
 
 /// Kill runs left behind by the previous dispatcher. PIDs can be reused, so only kill
 /// a process group if the command line contains one of the entries in `names`.
+/// The process's command line, or empty if it is gone. `ps` works on Linux and macOS; `/proc` is Linux-only.
+fn command_line(pid: u32) -> String {
+    std::process::Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
 pub fn reap_orphans(runs_dir: &Path, names: &[&str]) -> usize {
     let mut n = 0;
     let Ok(rd) = std::fs::read_dir(runs_dir) else {
@@ -176,8 +185,7 @@ pub fn reap_orphans(runs_dir: &Path, names: &[&str]) -> usize {
             .ok()
             .and_then(|s| s.trim().parse().ok());
         if let Some(p) = pid {
-            let cmd = std::fs::read(format!("/proc/{p}/cmdline")).unwrap_or_default();
-            let cmd = String::from_utf8_lossy(&cmd);
+            let cmd = command_line(p);
             if names.iter().any(|x| cmd.contains(x)) {
                 kill_group(Some(p));
                 n += 1;
