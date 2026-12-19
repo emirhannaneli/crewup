@@ -408,3 +408,21 @@ async fn slash_opens_a_filtered_command_menu() {
     app.text = "/src/main.rs is broken".into();
     assert!(app.command_menu().is_empty());
 }
+
+#[test]
+fn start_opens_picker_or_job() {
+    let (mut app, st, _) = setup("start");
+    let t = st.create_topic("Resume me", "claude", 30).unwrap();
+    app.refresh().unwrap();
+    app.start(Start::Picker);
+    assert_eq!(app.view, View::Picker);
+    assert_eq!(app.back, View::Home);
+    assert_eq!(app.picker_groups().concat()[0].id, t);
+    app.view = View::Home;
+    app.start(Start::Job(t));
+    assert_eq!(app.view, View::Job(t));
+    // An unknown topic leaves the home screen open.
+    app.view = View::Home;
+    app.start(Start::Job(t + 100));
+    assert_eq!(app.view, View::Home);
+}

@@ -22,9 +22,12 @@ use tokio_util::sync::CancellationToken;
     about = "Local crew environment for Claude Code, Codex and Antigravity"
 )]
 struct Cli {
-    /// Reopen a topic and give it a fresh turn budget: the given one, or the newest unfinished topic
-    #[arg(long, value_name = "TOPIC", num_args = 0..=1)]
+    /// Resume a topic with a fresh turn budget; without TOPIC, pick one from the job list
+    #[arg(short, long, value_name = "TOPIC", num_args = 0..=1)]
     resume: Option<Option<i64>>,
+    /// Resume the newest unfinished topic
+    #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
+    cont: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -71,8 +74,9 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// Resume a topic with a fresh turn budget; without TOPIC, pick one from the job list
     Resume {
-        topic: i64,
+        topic: Option<i64>,
         #[arg(long)]
         budget: Option<i64>,
     },
@@ -92,9 +96,9 @@ fn main() -> Result<()> {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let cli = Cli::parse();
-    if cli.resume.is_some() && cli.cmd.is_some() {
+    if (cli.resume.is_some() || cli.cont) && cli.cmd.is_some() {
         eprintln!(
-            "error: --resume cannot be combined with a subcommand (use `crew resume <topic>`)"
+            "error: --resume and --continue cannot be combined with a subcommand (use `crew resume [topic]`)"
         );
         std::process::exit(2);
     }
@@ -134,22 +138,35 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Some(Cmd::Probe { provider, yolo }) => probe::run(&provider, yolo).await,
+        // Without a topic there is nothing to resume headlessly; open the picker like `crew --resume`.
+        Some(Cmd::Resume {
+            topic: None,
+            budget: None,
+        }) => interactive(Some(None), false).await,
+        Some(Cmd::Resume {
+            topic: None,
+            budget: Some(_),
+        }) => bail!("--budget needs a topic: `crew resume <topic> --budget N`"),
         Some(c) => with_project(c).await,
-        None => {
-            let proj = auto_init().await?;
-            let topic = match cli.resume {
-                Some(t) => Some(resume_target(&proj, t)?),
-                None => None,
-            };
-            if server::is_up(proj.cfg.port, &proj.token()?).await {
-                if let Some(t) = topic {
-                    admin(&proj, "POST", "resume", json!({"topic": t, "budget": null})).await?;
-                }
-                tui::run_client(proj, topic).await
-            } else {
-                up(proj, false, false, topic).await
-            }
+        None => interactive(cli.resume, cli.cont).await,
+    }
+}
+
+/// A bare `crew`: open the TUI on the home screen, a resumed job, or the job picker.
+async fn interactive(resume: Option<Option<i64>>, cont: bool) -> Result<()> {
+    let proj = auto_init().await?;
+    let start = start_screen(&proj, resume, cont)?;
+    let topic = match start {
+        tui::Start::Job(t) => Some(t),
+        _ => None,
+    };
+    if server::is_up(proj.cfg.port, &proj.token()?).await {
+        if let Some(t) = topic {
+            admin(&proj, "POST", "resume", json!({"topic": t, "budget": null})).await?;
         }
+        tui::run_client(proj, start).await
+    } else {
+        up(proj, false, false, start).await
     }
 }
 
@@ -161,7 +178,7 @@ async fn with_project(c: Cmd) -> Result<()> {
                 bail!("doctor found problems");
             }
         }
-        Cmd::Up { headless, yolo } => up(proj, headless, yolo, None).await?,
+        Cmd::Up { headless, yolo } => up(proj, headless, yolo, tui::Start::Home).await?,
         Cmd::Ask { text, lead, budget } => {
             let r = admin(
                 &proj,
@@ -194,7 +211,10 @@ async fn with_project(c: Cmd) -> Result<()> {
             )
             .await?;
         }
-        Cmd::Resume { topic, budget } => {
+        Cmd::Resume {
+            topic: Some(topic),
+            budget,
+        } => {
             admin(
                 &proj,
                 "POST",
@@ -219,7 +239,9 @@ async fn with_project(c: Cmd) -> Result<()> {
                 );
             }
         }
-        Cmd::Init { .. } | Cmd::Probe { .. } => unreachable!(),
+        Cmd::Init { .. } | Cmd::Probe { .. } | Cmd::Resume { topic: None, .. } => {
+            unreachable!()
+        }
     }
     Ok(())
 }
@@ -266,7 +288,7 @@ fn status(proj: &Project) -> Result<()> {
     Ok(())
 }
 
-async fn up(proj: Project, headless: bool, yolo: bool, resume: Option<i64>) -> Result<()> {
+async fn up(proj: Project, headless: bool, yolo: bool, start: tui::Start) -> Result<()> {
     let token = proj.token()?;
     if server::is_up(proj.cfg.port, &token).await {
         bail!("crew is already running on port {}", proj.cfg.port);
@@ -304,7 +326,7 @@ async fn up(proj: Project, headless: bool, yolo: bool, resume: Option<i64>) -> R
         providers::all(),
         urls,
     );
-    if let Some(t) = resume {
+    if let tui::Start::Job(t) = start {
         disp.resume_topic(t, None)?;
     }
     let shutdown = CancellationToken::new();
@@ -334,7 +356,7 @@ async fn up(proj: Project, headless: bool, yolo: bool, resume: Option<i64>) -> R
         if tui::run(
             proj,
             perms == providers::Permissions::Full,
-            resume,
+            start,
             shutdown.clone(),
         )
         .await?
@@ -348,15 +370,20 @@ async fn up(proj: Project, headless: bool, yolo: bool, resume: Option<i64>) -> R
     Ok(())
 }
 
-/// The topic `--resume` should reopen: the given one, or the newest unfinished one.
-fn resume_target(proj: &Project, topic: Option<i64>) -> Result<i64> {
+/// The screen a bare `crew` opens on, as in Claude Code: `--resume <topic>` opens that job,
+/// `--resume` alone opens the job picker, `--continue` opens the newest unfinished job.
+fn start_screen(proj: &Project, resume: Option<Option<i64>>, cont: bool) -> Result<tui::Start> {
     let s = store::Store::open(&proj.db())?;
-    match topic {
-        Some(t) if s.topic(t)?.is_some() => Ok(t),
-        Some(t) => bail!("topic {t} not found"),
-        None => s
+    match (resume, cont) {
+        (Some(Some(t)), _) if s.topic(t)?.is_some() => Ok(tui::Start::Job(t)),
+        (Some(Some(t)), _) => bail!("topic {t} not found"),
+        (Some(None), _) if s.topics()?.is_empty() => bail!("no topic to resume"),
+        (Some(None), _) => Ok(tui::Start::Picker),
+        (None, true) => s
             .latest_unfinished()?
-            .ok_or_else(|| anyhow::anyhow!("no unfinished topic to resume")),
+            .map(tui::Start::Job)
+            .ok_or_else(|| anyhow::anyhow!("no unfinished topic to continue")),
+        (None, false) => Ok(tui::Start::Home),
     }
 }
 

@@ -79,6 +79,16 @@ pub fn agent_color(a: &str) -> Color {
     }
 }
 
+/// The screen the TUI opens on.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Start {
+    Home,
+    /// A job (`crew --resume <topic>`, `crew --continue`).
+    Job(i64),
+    /// The job picker (`crew --resume` without a topic).
+    Picker,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum View {
     Home,
@@ -190,11 +200,16 @@ impl App {
         Ok(a)
     }
 
-    /// Open a job directly (`crew --resume`).
-    fn focus(&mut self, id: i64) {
-        if self.topics.iter().any(|t| t.id == id) {
-            self.open(id);
-            let _ = self.refresh();
+    fn start(&mut self, start: Start) {
+        match start {
+            Start::Home => {}
+            Start::Job(id) => {
+                if self.topics.iter().any(|t| t.id == id) {
+                    self.open(id);
+                    let _ = self.refresh();
+                }
+            }
+            Start::Picker => self.open_picker(),
         }
     }
     fn open(&mut self, id: i64) {
@@ -409,11 +424,11 @@ fn ask_keep(term: &mut DefaultTerminal) -> Result<Option<bool>> {
 pub async fn run(
     proj: Project,
     yolo: bool,
-    focus: Option<i64>,
+    start: Start,
     shutdown: CancellationToken,
 ) -> Result<bool> {
     let mut app = App::new(proj, yolo)?;
-    focus.inspect(|&id| app.focus(id));
+    app.start(start);
     let mut term = enter();
     let r = event_loop(&mut term, &mut app, true).await;
     leave();
@@ -424,9 +439,9 @@ pub async fn run(
     Ok(keep)
 }
 
-pub async fn run_client(proj: Project, focus: Option<i64>) -> Result<()> {
+pub async fn run_client(proj: Project, start: Start) -> Result<()> {
     let mut app = App::new(proj, false)?;
-    focus.inspect(|&id| app.focus(id));
+    app.start(start);
     let mut term = enter();
     let r = event_loop(&mut term, &mut app, false).await;
     leave();

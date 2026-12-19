@@ -93,7 +93,7 @@ impl App {
         }
     }
 
-    fn open_picker(&mut self) {
+    pub(super) fn open_picker(&mut self) {
         if self.view != View::Picker {
             self.back = self.view;
             self.view = View::Picker;
