@@ -171,6 +171,44 @@ async fn two_failures_degrade_agent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn run_end_releases_only_that_agents_locks() {
+    let (d, st, ct) = setup(
+        |st| {
+            vec![fake(
+                "claude",
+                st,
+                5,
+                Arc::new(|s, t, _| {
+                    s.lock_files(t, "claude", &["src/a.rs".into()]).unwrap();
+                    s.post(t, "claude", "human", "edited a.rs, forgot to unlock")
+                        .unwrap();
+                    true
+                }),
+            )]
+        },
+        Config::default(),
+    );
+    let t = d.ask("x", None, None).unwrap();
+    st.lock_files(t, "codex", &["src/b.rs".into()]).unwrap();
+    until(|| st.topic(t).unwrap().unwrap().spent >= 1).await;
+    until(|| {
+        st.locks(Some(t))
+            .unwrap()
+            .iter()
+            .all(|l| l.owner != "claude")
+    })
+    .await;
+    let left: Vec<_> = st
+        .locks(Some(t))
+        .unwrap()
+        .into_iter()
+        .map(|l| l.path)
+        .collect();
+    assert_eq!(left, ["src/b.rs"], "another agent's lock must survive");
+    ct.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn silent_runs_send_topic_to_human() {
     let (d, st, ct) = setup(
         |st| vec![fake("claude", st, 5, Arc::new(|_, _, _| true))],

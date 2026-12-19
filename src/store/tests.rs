@@ -25,6 +25,44 @@ fn locks_conflict_on_overlap() {
         .unwrap();
 }
 #[test]
+fn lock_paths_are_normalized_to_the_project() {
+    let root = std::path::Path::new("/work/proj");
+    let n = |p: &str| normalize_lock_path(p, root);
+    for (input, want) in [
+        ("src/a.rs", "src/a.rs"),
+        ("./src//a.rs", "src/a.rs"),
+        ("/work/proj/src/a.rs", "src/a.rs"),
+        ("src/x/../a.rs", "src/a.rs"),
+        ("src/auth/", "src/auth"),
+        ("src/auth/**", "src/auth/**"),
+        ("./src/auth/*", "src/auth/**"),
+        ("/work/proj/", "**"),
+        (".", "**"),
+    ] {
+        assert_eq!(n(input).unwrap(), want, "{input}");
+    }
+    for bad in [
+        "../other/a.rs",
+        "/work/projX/a.rs",
+        "/etc/passwd",
+        "src/../../a",
+    ] {
+        assert!(n(bad).is_err(), "{bad} must be rejected");
+    }
+}
+#[test]
+fn release_agent_locks_is_scoped_to_agent_and_topic() {
+    let s = Store::memory();
+    let a = s.create_topic("a", "claude", 30).unwrap();
+    let b = s.create_topic("b", "claude", 30).unwrap();
+    s.lock_files(a, "claude", &["x".into()]).unwrap();
+    s.lock_files(b, "claude", &["y".into()]).unwrap();
+    s.lock_files(a, "codex", &["z".into()]).unwrap();
+    assert_eq!(s.release_agent_locks(a, "claude").unwrap(), 1);
+    let left: Vec<_> = s.locks(None).unwrap().into_iter().map(|l| l.path).collect();
+    assert_eq!(left, ["y", "z"]);
+}
+#[test]
 fn pending_follows_nudge_cursor() {
     let s = Store::memory();
     let t = s.create_topic("x", "claude", 30).unwrap();

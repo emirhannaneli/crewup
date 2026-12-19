@@ -27,7 +27,7 @@ pub async fn run(name: &str, yolo: bool) -> Result<()> {
     let store = Arc::new(Store::open(&dir.join("probe.db"))?);
     let topic = store.create_topic("probe", name, 10)?;
     let ct = CancellationToken::new();
-    let app = crate::server::mcp_router(store.clone(), "probe", &ct);
+    let app = crate::server::mcp_router(store.clone(), &dir, "probe", &ct);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/mcp/probe/{name}", listener.local_addr()?);
     let c2 = ct.clone();

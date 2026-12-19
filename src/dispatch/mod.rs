@@ -232,6 +232,11 @@ impl Dispatcher {
             Ok(o) => (o.success, o.exit, o.note, o.session),
             Err(e) => (false, -1, Some(format!("{e:#}")), None),
         };
+        // A run is the unit of work: locks the agent forgot to release must not block others until the topic closes.
+        let left = self.store.release_agent_locks(topic, agent)?;
+        if left > 0 {
+            tracing::info!("run {run}: released {left} lock(s) {agent} left in topic {topic}");
+        }
         // A user cancellation does not count as an agent failure.
         if note.as_deref() == Some(crate::providers::CANCELLED) {
             self.store.rewind_run(run)?;

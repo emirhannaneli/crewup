@@ -14,6 +14,42 @@ fn overlaps(a: &str, b: &str) -> bool {
         || a.starts_with(&format!("{b}/"))
 }
 
+/// Turn a lock path into its canonical project-relative form so that `./src/a.rs`,
+/// `src//a.rs` and `/abs/project/src/a.rs` name the same lock. A trailing `*`/`**`
+/// becomes `/**`; the whole project is `**`. Paths outside `root` are rejected.
+pub fn normalize_lock_path(p: &str, root: &std::path::Path) -> Result<String> {
+    let p = p.trim();
+    let glob = p.ends_with('*');
+    let body = p.trim_end_matches('*');
+    let rel = if body.starts_with('/') {
+        let root = root.to_string_lossy();
+        let root = root.trim_end_matches('/');
+        match body.strip_prefix(root) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => rest.to_string(),
+            _ => bail!("'{p}' is outside the project"),
+        }
+    } else {
+        body.to_string()
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    bail!("'{p}' is outside the project");
+                }
+            }
+            s => parts.push(s),
+        }
+    }
+    Ok(match (parts.is_empty(), glob) {
+        (true, _) => "**".into(),
+        (false, true) => format!("{}/**", parts.join("/")),
+        (false, false) => parts.join("/"),
+    })
+}
+
 impl Store {
     pub fn lock_files(&self, topic: i64, agent: &str, paths: &[String]) -> Result<()> {
         let mut c = self.c();
@@ -44,6 +80,13 @@ impl Store {
             )?;
         }
         Ok(n)
+    }
+    /// Release what one agent holds in one topic, e.g. when its run ends; returns the count.
+    pub fn release_agent_locks(&self, topic: i64, agent: &str) -> Result<usize> {
+        Ok(self.c().execute(
+            "DELETE FROM locks WHERE topic=?1 AND owner=?2",
+            params![topic, agent],
+        )?)
     }
     pub fn release_locks_of(&self, topic: i64) -> Result<()> {
         self.c()

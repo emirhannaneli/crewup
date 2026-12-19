@@ -333,12 +333,13 @@ async fn up(proj: Project, headless: bool, yolo: bool, start: tui::Start) -> Res
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", proj.cfg.port))
         .await
         .map_err(|e| anyhow::anyhow!("could not listen on 127.0.0.1:{}: {e}", proj.cfg.port))?;
-    let app =
-        server::mcp_router(st, &token, &shutdown).merge(server::admin_router(server::Admin {
+    let app = server::mcp_router(st, &proj.root, &token, &shutdown).merge(server::admin_router(
+        server::Admin {
             disp: disp.clone(),
             token,
             shutdown: shutdown.clone(),
-        }));
+        },
+    ));
     let sd = shutdown.clone();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app)

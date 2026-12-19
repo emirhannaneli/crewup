@@ -1,5 +1,5 @@
 //! The MCP bridge identifies the caller by URL (/mcp/<token>/<agent>).
-use crate::store::{AGENTS, Store};
+use crate::store::{AGENTS, Store, normalize_lock_path};
 use rmcp::{
     ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -7,22 +7,32 @@ use rmcp::{
     schemars, tool, tool_handler, tool_router,
 };
 use serde::Deserialize;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Bridge {
     agent: String,
     store: Arc<Store>,
+    /// Project root, used to make lock paths project-relative.
+    root: Arc<PathBuf>,
     tool_router: ToolRouter<Self>,
 }
 
 impl Bridge {
-    pub fn new(agent: &str, store: Arc<Store>) -> Self {
+    pub fn new(agent: &str, store: Arc<Store>, root: Arc<PathBuf>) -> Self {
         Self {
             agent: agent.into(),
             store,
+            root,
             tool_router: Self::tool_router(),
         }
+    }
+    fn lock_paths(&self, paths: &[String]) -> Result<Vec<String>, String> {
+        paths
+            .iter()
+            .map(|p| e(normalize_lock_path(p, &self.root)))
+            .collect()
     }
 }
 
@@ -147,15 +157,17 @@ impl Bridge {
         Ok("task updated".into())
     }
     #[tool(
-        description = "Lock files or a directory (`dir/**`). If another agent holds a conflicting lock, the request fails and identifies the owner. Locks are advisory and do not prevent filesystem changes."
+        description = "Lock files or a directory (`dir/**`). If another agent holds a conflicting lock, the request fails and identifies the owner. Locks are advisory and do not prevent filesystem changes. Paths are stored relative to the project root. Your locks in a topic are released when your run ends."
     )]
     fn lock_files(&self, Parameters(p): Parameters<LockFiles>) -> Result<String, String> {
-        e(self.store.lock_files(p.topic, &self.agent, &p.paths))?;
+        let paths = self.lock_paths(&p.paths)?;
+        e(self.store.lock_files(p.topic, &self.agent, &paths))?;
         Ok("lock acquired".into())
     }
     #[tool(description = "Release your own locks.")]
     fn unlock_files(&self, Parameters(p): Parameters<UnlockFiles>) -> Result<String, String> {
-        let n = e(self.store.unlock_files(&self.agent, &p.paths))?;
+        let paths = self.lock_paths(&p.paths)?;
+        let n = e(self.store.unlock_files(&self.agent, &paths))?;
         Ok(format!("locks released: {n}"))
     }
     #[tool(

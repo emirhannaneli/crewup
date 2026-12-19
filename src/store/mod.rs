@@ -230,6 +230,7 @@ impl Store {
 }
 
 mod locks;
+pub use locks::normalize_lock_path;
 mod runs;
 mod tasks;
 #[cfg(test)]
