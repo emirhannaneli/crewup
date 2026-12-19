@@ -309,11 +309,10 @@ async fn up(proj: Project, headless: bool, yolo: bool, start: tui::Start) -> Res
         }
     };
     let crew = proj.cfg.crew();
-    if perms != providers::Permissions::Full && crew.contains(&"codex") {
-        eprintln!(
-            "Warning: Codex does not support command allowlists. At the {:?} permission level, it uses the workspace-write sandbox, which allows shell commands to run in the project directory.",
-            perms
-        );
+    if crew.contains(&"codex")
+        && let Some(w) = providers::codex::permission_warning(&perms)
+    {
+        eprintln!("Warning: {w}");
     }
     let st = Arc::new(store::Store::open(&proj.db())?);
     let mut urls = std::collections::HashMap::new();

@@ -2,6 +2,22 @@ use super::*;
 
 pub struct Codex;
 
+/// Codex cannot enforce `shell_allow`: below full access it runs in the workspace-write sandbox,
+/// where any command may run inside the project. Shown by `crew up` and `crew doctor`.
+pub fn permission_warning(p: &Permissions) -> Option<String> {
+    (*p != Permissions::Full).then(|| {
+        let level = if *p == Permissions::Workspace {
+            "workspace"
+        } else {
+            "workspace+shell"
+        };
+        format!(
+            "Codex has no command allowlist: at the {level} level it runs in the workspace-write sandbox, \
+             which lets it run any shell command inside the project, not only those in shell_allow."
+        )
+    })
+}
+
 #[async_trait]
 impl Provider for Codex {
     fn id(&self) -> &'static str {
@@ -96,6 +112,18 @@ fn turn_usage(u: &serde_json::Value) -> crate::store::Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_warning_only_below_full_access() {
+        assert!(permission_warning(&Permissions::Full).is_none());
+        let w = permission_warning(&Permissions::WorkspaceShell).unwrap();
+        assert!(w.contains("workspace+shell") && w.contains("shell_allow"));
+        assert!(
+            permission_warning(&Permissions::Workspace)
+                .unwrap()
+                .contains("at the workspace level")
+        );
+    }
 
     #[test]
     fn usage_sums_completed_turns() {

@@ -320,7 +320,12 @@ pub async fn doctor(proj: &Project) -> bool {
     };
     let token = proj.token().ok();
     line(token.is_some(), "token (.crewup/token)".into());
+    let crew = proj.cfg.crew();
     for p in providers::all() {
+        if !crew.contains(&p.id()) {
+            println!("· {} is not in this crew (`agents` in crewup.toml)", p.id());
+            continue;
+        }
         let d = p.detect().await;
         line(
             d.installed,
@@ -350,10 +355,32 @@ pub async fn doctor(proj: &Project) -> bool {
         is_git_repo(&proj.root),
         "project is a git repository (Codex requires it)".into(),
     );
+    // Warnings point out permission gaps without failing the check.
+    let perms = match proj.cfg.permission.as_str() {
+        "workspace" => Some(providers::Permissions::Workspace),
+        "workspace+shell" => Some(providers::Permissions::WorkspaceShell),
+        o => {
+            line(false, format!("crewup.toml: invalid permission '{o}'"));
+            None
+        }
+    };
+    if crew.contains(&"codex")
+        && let Some(w) = perms
+            .as_ref()
+            .and_then(providers::codex::permission_warning)
+    {
+        println!("! {w}");
+    }
+    if !proj.cfg.mcp_servers.is_empty() {
+        println!(
+            "! mcp_servers ({}) can be used without approval; check each with `crew probe <agent>`",
+            proj.cfg.mcp_servers.join(", ")
+        );
+    }
     match &token {
         Some(t) if crate::server::is_up(proj.cfg.port, t).await => {
             line(true, format!("crew is running (port {})", proj.cfg.port));
-            for a in crate::store::AGENTS {
+            for a in &crew {
                 let init = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"doctor","version":"0"}}});
                 let r = crate::server::call(
                     proj.cfg.port,
