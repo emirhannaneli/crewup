@@ -117,6 +117,13 @@ impl App {
         a.prev_status = a.topics.iter().map(|t| (t.id, t.status)).collect();
         Ok(a)
     }
+    /// Select a topic in the list, if it exists.
+    fn focus(&mut self, id: i64) {
+        if let Some(i) = self.topics.iter().position(|t| t.id == id) {
+            self.sel.select(Some(i));
+            let _ = self.refresh();
+        }
+    }
     fn cur(&self) -> Option<&Topic> {
         self.sel.selected().and_then(|i| self.topics.get(i))
     }
@@ -232,8 +239,14 @@ fn leave() {
     ratatui::restore();
 }
 
-pub async fn run(proj: Project, yolo: bool, shutdown: CancellationToken) -> Result<bool> {
+pub async fn run(
+    proj: Project,
+    yolo: bool,
+    focus: Option<i64>,
+    shutdown: CancellationToken,
+) -> Result<bool> {
     let mut app = App::new(proj, yolo)?;
+    focus.inspect(|&id| app.focus(id));
     let mut term = enter();
     let r = event_loop(&mut term, &mut app, true).await;
     leave();
@@ -244,8 +257,9 @@ pub async fn run(proj: Project, yolo: bool, shutdown: CancellationToken) -> Resu
     Ok(keep)
 }
 
-pub async fn run_client(proj: Project) -> Result<()> {
+pub async fn run_client(proj: Project, focus: Option<i64>) -> Result<()> {
     let mut app = App::new(proj, false)?;
+    focus.inspect(|&id| app.focus(id));
     let mut term = enter();
     let r = event_loop(&mut term, &mut app, false).await;
     leave();

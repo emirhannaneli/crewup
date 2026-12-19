@@ -108,6 +108,11 @@ fn mcp_entry(path: &Path) -> Option<Value> {
 
 /// `yes`: no prompts. `auto`: implicit init from a bare `crew` (also skips the user-level Codex config).
 pub fn init(root: &Path, yes: bool, auto: bool) -> Result<()> {
+    init_in(root, yes, auto, std::env::var_os("HOME").map(PathBuf::from))
+}
+
+/// `home` is where Codex's user-level config lives; tests pass a temp dir so they never touch the real one.
+fn init_in(root: &Path, yes: bool, auto: bool, home: Option<PathBuf>) -> Result<()> {
     let proj = Project::load(root)?;
     // Tokens are written into these files, so they must never be tracked by git.
     for f in [".mcp.json", ".agents/mcp_config.json"] {
@@ -177,7 +182,7 @@ pub fn init(root: &Path, yes: bool, auto: bool) -> Result<()> {
     add_block(&root.join("CLAUDE.md"), PROTOCOL, &mut m, ask)?;
     add_block(&root.join("AGENTS.md"), PROTOCOL, &mut m, ask)?;
     if !auto {
-        codex_user_config(&proj, yes)?;
+        codex_user_config(&proj, yes, home)?;
     }
     std::fs::write(
         proj.dir().join("init.json"),
@@ -187,11 +192,11 @@ pub fn init(root: &Path, yes: bool, auto: bool) -> Result<()> {
 }
 
 /// Codex's MCP config is user-level: show it and ask before writing.
-fn codex_user_config(proj: &Project, yes: bool) -> Result<()> {
-    let Some(home) = std::env::var_os("HOME") else {
+fn codex_user_config(proj: &Project, yes: bool, home: Option<PathBuf>) -> Result<()> {
+    let Some(home) = home else {
         return Ok(());
     };
-    let f = PathBuf::from(home).join(".codex/config.toml");
+    let f = home.join(".codex/config.toml");
     let old = std::fs::read_to_string(&f).unwrap_or_default();
     if old.contains("[mcp_servers.crewup]") {
         return Ok(());
@@ -213,6 +218,7 @@ fn codex_user_config(proj: &Project, yes: bool) -> Result<()> {
     } else {
         "\n"
     };
+    std::fs::create_dir_all(home.join(".codex"))?;
     std::fs::write(&f, format!("{old}{sep}\n{block}"))?;
     Ok(())
 }
@@ -392,7 +398,7 @@ mod tests {
             .args(["add", ".mcp.json"])
             .output()
             .unwrap();
-        let e = init(&d, true, false).unwrap_err().to_string();
+        let e = init_in(&d, true, false, None).unwrap_err().to_string();
         assert!(e.contains("tracked by git"), "{e}");
         assert!(!d.join(".crewup/token").exists(), "no token may be written");
     }
@@ -404,7 +410,7 @@ mod tests {
             serde_json::json!({"mcpServers": {"other": {"url": "x"}, "crewup": {"url": "old"}}});
         std::fs::write(d.join(".mcp.json"), prev.to_string()).unwrap();
         std::fs::write(d.join("CLAUDE.md"), "# mine\n").unwrap();
-        init(&d, true, false).unwrap();
+        init_in(&d, true, false, Some(d.join("home"))).unwrap();
         // user customises a file init created
         let toml = d.join("crewup.toml");
         std::fs::write(
@@ -441,7 +447,7 @@ mod tests {
         let d = repo("auto");
         let home = d.join("home");
         std::fs::create_dir_all(home.join(".codex")).unwrap();
-        init(&d, true, true).unwrap();
+        init_in(&d, true, true, Some(home.clone())).unwrap();
         assert!(is_initialized(&d));
         assert!(!home.join(".codex/config.toml").exists());
     }

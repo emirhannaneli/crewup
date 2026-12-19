@@ -111,3 +111,15 @@ fn human_messages_wake_nobody_and_only_lead_finishes() {
     s.topic_done(t, "claude", "finished").unwrap();
     assert_eq!(s.topic(t).unwrap().unwrap().status, TopicStatus::Done);
 }
+
+#[test]
+fn latest_unfinished_skips_done_topics() {
+    let s = Store::memory();
+    assert_eq!(s.latest_unfinished().unwrap(), None);
+    let a = s.create_topic("a", "claude", 30).unwrap();
+    let b = s.create_topic("b", "claude", 30).unwrap();
+    s.set_topic_status(b, TopicStatus::Done).unwrap();
+    assert_eq!(s.latest_unfinished().unwrap(), Some(a));
+    s.set_topic_status(a, TopicStatus::Stopped).unwrap();
+    assert_eq!(s.latest_unfinished().unwrap(), Some(a));
+}

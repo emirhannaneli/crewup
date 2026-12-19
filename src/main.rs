@@ -22,6 +22,9 @@ use tokio_util::sync::CancellationToken;
     about = "Local crew environment for Claude Code, Codex and Antigravity"
 )]
 struct Cli {
+    /// Reopen a topic and give it a fresh turn budget: the given one, or the newest unfinished topic
+    #[arg(long, value_name = "TOPIC", num_args = 0..=1)]
+    resume: Option<Option<i64>>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -89,6 +92,12 @@ fn main() -> Result<()> {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let cli = Cli::parse();
+    if cli.resume.is_some() && cli.cmd.is_some() {
+        eprintln!(
+            "error: --resume cannot be combined with a subcommand (use `crew resume <topic>`)"
+        );
+        std::process::exit(2);
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -128,10 +137,17 @@ async fn run(cli: Cli) -> Result<()> {
         Some(c) => with_project(c).await,
         None => {
             let proj = auto_init().await?;
+            let topic = match cli.resume {
+                Some(t) => Some(resume_target(&proj, t)?),
+                None => None,
+            };
             if server::is_up(proj.cfg.port, &proj.token()?).await {
-                tui::run_client(proj).await
+                if let Some(t) = topic {
+                    admin(&proj, "POST", "resume", json!({"topic": t, "budget": null})).await?;
+                }
+                tui::run_client(proj, topic).await
             } else {
-                up(proj, false, false).await
+                up(proj, false, false, topic).await
             }
         }
     }
@@ -145,7 +161,7 @@ async fn with_project(c: Cmd) -> Result<()> {
                 bail!("doctor found problems");
             }
         }
-        Cmd::Up { headless, yolo } => up(proj, headless, yolo).await?,
+        Cmd::Up { headless, yolo } => up(proj, headless, yolo, None).await?,
         Cmd::Ask { text, lead, budget } => {
             let r = admin(
                 &proj,
@@ -250,7 +266,7 @@ fn status(proj: &Project) -> Result<()> {
     Ok(())
 }
 
-async fn up(proj: Project, headless: bool, yolo: bool) -> Result<()> {
+async fn up(proj: Project, headless: bool, yolo: bool, resume: Option<i64>) -> Result<()> {
     let token = proj.token()?;
     if server::is_up(proj.cfg.port, &token).await {
         bail!("crew is already running on port {}", proj.cfg.port);
@@ -288,6 +304,9 @@ async fn up(proj: Project, headless: bool, yolo: bool) -> Result<()> {
         providers::all(),
         urls,
     );
+    if let Some(t) = resume {
+        disp.resume_topic(t, None)?;
+    }
     let shutdown = CancellationToken::new();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", proj.cfg.port))
         .await
@@ -315,6 +334,7 @@ async fn up(proj: Project, headless: bool, yolo: bool) -> Result<()> {
         if tui::run(
             proj,
             perms == providers::Permissions::Full,
+            resume,
             shutdown.clone(),
         )
         .await?
@@ -326,6 +346,18 @@ async fn up(proj: Project, headless: bool, yolo: bool) -> Result<()> {
     shutdown.cancel();
     let _ = lp.await;
     Ok(())
+}
+
+/// The topic `--resume` should reopen: the given one, or the newest unfinished one.
+fn resume_target(proj: &Project, topic: Option<i64>) -> Result<i64> {
+    let s = store::Store::open(&proj.db())?;
+    match topic {
+        Some(t) if s.topic(t)?.is_some() => Ok(t),
+        Some(t) => bail!("topic {t} not found"),
+        None => s
+            .latest_unfinished()?
+            .ok_or_else(|| anyhow::anyhow!("no unfinished topic to resume")),
+    }
 }
 
 /// A bare `crew` initializes the project when needed and runs the doctor before opening the TUI.

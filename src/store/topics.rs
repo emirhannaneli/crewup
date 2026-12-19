@@ -31,6 +31,14 @@ impl Store {
         Ok(s.query_map([], topic_row)?
             .collect::<std::result::Result<_, _>>()?)
     }
+    /// The newest topic that is not finished, for `crew --resume`.
+    pub fn latest_unfinished(&self) -> Result<Option<i64>> {
+        Ok(self
+            .topics()?
+            .into_iter()
+            .find(|t| t.status != TopicStatus::Done)
+            .map(|t| t.id))
+    }
     pub fn set_topic_status(&self, id: i64, status: TopicStatus) -> Result<()> {
         self.c().execute(
             "UPDATE topics SET status=?2 WHERE id=?1",
