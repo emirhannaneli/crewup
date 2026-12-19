@@ -87,7 +87,6 @@ impl Provider for Claude {
             session: Some(v["session_id"].as_str().unwrap_or(&sid).to_string()),
             success,
             exit: e.exit,
-            final_text: v["result"].as_str().map(str::to_string),
             note,
         })
     }

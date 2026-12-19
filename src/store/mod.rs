@@ -1,0 +1,199 @@
+//! SQLite state store. Persistent state determines which agents to wake and which messages have been read.
+use anyhow::{Result, bail};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use std::path::Path;
+use std::sync::Mutex;
+
+pub const AGENTS: [&str; 3] = ["claude", "codex", "agy"];
+
+/// A status stored as text in SQLite and serialized under the same name in JSON.
+macro_rules! string_enum {
+    ($(#[$m:meta])* $name:ident { $($v:ident = $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name { $(#[serde(rename = $s)] $v),+ }
+        impl $name {
+            pub fn as_str(self) -> &'static str { match self { $(Self::$v => $s),+ } }
+        }
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
+        }
+        impl ToSql for $name {
+            fn to_sql(&self, a: Assign) -> rusqlite::Result<()> { self.as_str().to_sql(a) }
+        }
+        impl FromSql for $name {
+            fn column_result(v: ValueRef<'_>) -> FromSqlResult<Self> {
+                match v.as_str()? {
+                    $($s => Ok(Self::$v),)+
+                    other => Err(FromSqlError::Other(format!("unknown {}: {other}", stringify!($name)).into())),
+                }
+            }
+        }
+    };
+}
+
+string_enum! {
+    /// Lifecycle of a topic.
+    TopicStatus {
+        Open = "open",
+        WaitingHuman = "waiting_human",
+        Done = "done",
+        Stopped = "stopped",
+        BudgetExhausted = "budget_exhausted",
+    }
+}
+string_enum! {
+    /// Whether an agent can be woken.
+    AgentStatus {
+        Idle = "idle",
+        Running = "running",
+        Degraded = "degraded",
+    }
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY, provider TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'idle',
+  failures INTEGER NOT NULL DEFAULT 0, nomsg INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS topics(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, lead TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open', budget INTEGER NOT NULL, spent INTEGER NOT NULL DEFAULT 0,
+  idle_nudged INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT (unixepoch()));
+CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, topic INTEGER NOT NULL, sender TEXT NOT NULL,
+  recipient TEXT NOT NULL, body TEXT NOT NULL, ts INTEGER NOT NULL DEFAULT (unixepoch()));
+CREATE INDEX IF NOT EXISTS messages_topic ON messages(topic, id);
+CREATE TABLE IF NOT EXISTS reads(agent TEXT NOT NULL, topic INTEGER NOT NULL, last_read INTEGER NOT NULL DEFAULT 0,
+  nudged INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(agent, topic));
+CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, topic INTEGER NOT NULL, title TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '', creator TEXT NOT NULL, owner TEXT, status TEXT NOT NULL DEFAULT 'open');
+CREATE TABLE IF NOT EXISTS locks(path TEXT PRIMARY KEY, topic INTEGER NOT NULL, owner TEXT NOT NULL,
+  ts INTEGER NOT NULL DEFAULT (unixepoch()));
+CREATE TABLE IF NOT EXISTS sessions(topic INTEGER NOT NULL, agent TEXT NOT NULL, session_id TEXT NOT NULL,
+  PRIMARY KEY(topic, agent));
+CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, topic INTEGER NOT NULL, agent TEXT NOT NULL,
+  started INTEGER NOT NULL DEFAULT (unixepoch()), ended INTEGER, exit INTEGER, trigger_msg INTEGER, log TEXT, nudged_before INTEGER NOT NULL DEFAULT 0);
+";
+
+pub struct Store(Mutex<Connection>);
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Topic {
+    pub id: i64,
+    pub title: String,
+    pub lead: String,
+    pub status: TopicStatus,
+    pub budget: i64,
+    pub spent: i64,
+}
+#[derive(Serialize, Clone, Debug)]
+pub struct Msg {
+    pub id: i64,
+    pub topic: i64,
+    pub sender: String,
+    pub recipient: String,
+    pub body: String,
+    pub ts: i64,
+}
+#[derive(Serialize, Clone, Debug)]
+pub struct Task {
+    pub id: i64,
+    pub title: String,
+    pub detail: String,
+    pub creator: String,
+    pub owner: Option<String>,
+    pub status: String,
+}
+#[derive(Serialize, Clone, Debug)]
+pub struct Lock {
+    pub path: String,
+    pub owner: String,
+}
+/// Everything `topic_read` returns about one topic.
+#[derive(Serialize, Clone, Debug)]
+pub struct TopicSnapshot {
+    pub topic: Topic,
+    pub messages: Vec<Msg>,
+    pub tasks: Vec<Task>,
+    pub locks: Vec<Lock>,
+}
+#[derive(Serialize, Clone, Debug)]
+pub struct AgentRow {
+    pub id: String,
+    pub status: AgentStatus,
+    pub failures: i64,
+}
+
+fn topic_row(r: &rusqlite::Row) -> rusqlite::Result<Topic> {
+    Ok(Topic {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        lead: r.get(2)?,
+        status: r.get(3)?,
+        budget: r.get(4)?,
+        spent: r.get(5)?,
+    })
+}
+fn msg_row(r: &rusqlite::Row) -> rusqlite::Result<Msg> {
+    Ok(Msg {
+        id: r.get(0)?,
+        topic: r.get(1)?,
+        sender: r.get(2)?,
+        recipient: r.get(3)?,
+        body: r.get(4)?,
+        ts: r.get(5)?,
+    })
+}
+/// Match messages sent directly to the agent or to everyone, excluding the agent's own messages.
+const FOR_AGENT: &str = "m.sender != ?1 AND (m.recipient = ?1 OR m.recipient = 'all')";
+const TOPIC_COLS: &str = "id,title,lead,status,budget,spent";
+const MSG_COLS: &str = "id,topic,sender,recipient,body,ts";
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let c = Connection::open(path)?;
+        c.pragma_update(None, "journal_mode", "WAL")?;
+        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        c.execute_batch(SCHEMA)?;
+        for a in AGENTS {
+            c.execute(
+                "INSERT OR IGNORE INTO agents(id,provider) VALUES(?1,?1)",
+                [a],
+            )?;
+        }
+        Ok(Self(Mutex::new(c)))
+    }
+    #[cfg(test)]
+    pub fn memory() -> Self {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        for a in AGENTS {
+            c.execute("INSERT INTO agents(id,provider) VALUES(?1,?1)", [a])
+                .unwrap();
+        }
+        Self(Mutex::new(c))
+    }
+    fn c(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Recover from a crash by closing interrupted runs and resetting running agents to idle.
+    pub fn recover(&self) -> Result<usize> {
+        let c = self.c();
+        // Treat messages from interrupted turns as undelivered so the same agent gets nudged again after a crash.
+        c.execute("UPDATE reads SET nudged=MIN(nudged, (SELECT MIN(r.nudged_before) FROM runs r WHERE r.ended IS NULL AND r.agent=reads.agent AND r.topic=reads.topic))
+            WHERE EXISTS (SELECT 1 FROM runs r WHERE r.ended IS NULL AND r.agent=reads.agent AND r.topic=reads.topic)", [])?;
+        let n = c.execute(
+            "UPDATE runs SET ended=unixepoch(), exit=-1 WHERE ended IS NULL",
+            [],
+        )?;
+        c.execute("UPDATE agents SET status='idle' WHERE status='running'", [])?;
+        Ok(n)
+    }
+}
+
+mod locks;
+mod runs;
+mod tasks;
+#[cfg(test)]
+mod tests;
+mod topics;

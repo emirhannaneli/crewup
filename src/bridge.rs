@@ -101,10 +101,11 @@ impl Bridge {
         description = "Return the topic's messages, tasks and locks. Mark the returned messages as read."
     )]
     fn topic_read(&self, Parameters(p): Parameters<TopicRead>) -> Result<String, String> {
-        let (t, m, tasks, locks) = e(self.store.topic_read(&self.agent, p.topic, p.since))?;
-        Ok(js(
-            &serde_json::json!({"topic": t, "messages": m, "tasks": tasks, "locks": locks}),
-        ))
+        Ok(js(&e(self.store.topic_read(
+            &self.agent,
+            p.topic,
+            p.since,
+        ))?))
     }
     #[tool(
         description = "Post a message to a topic. Set `to` to an agent name, 'all' or 'human'. Defaults to 'all'."
@@ -119,10 +120,10 @@ impl Bridge {
     }
     #[tool(description = "Create a task and wake the assigned agent, if any.")]
     fn task_create(&self, Parameters(p): Parameters<TaskCreate>) -> Result<String, String> {
-        if let Some(a) = &p.assignee {
-            if !AGENTS.contains(&a.as_str()) {
-                return Err(format!("unknown agent: {a}"));
-            }
+        if let Some(a) = &p.assignee
+            && !AGENTS.contains(&a.as_str())
+        {
+            return Err(format!("unknown agent: {a}"));
         }
         let id = e(self.store.task_create(
             p.topic,

@@ -43,7 +43,6 @@ pub struct RunOutcome {
     pub session: Option<String>,
     pub success: bool,
     pub exit: i32,
-    pub final_text: Option<String>,
     /// Reason for failure, such as a timeout or permission denial.
     pub note: Option<String>,
 }

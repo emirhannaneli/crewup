@@ -244,7 +244,7 @@ fn status(proj: &Project) -> Result<()> {
         );
     }
     println!("Locks:");
-    for l in s.all_locks()? {
+    for l in s.locks(None)? {
         println!("  {} ← {}", l.path, l.owner);
     }
     Ok(())

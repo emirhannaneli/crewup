@@ -1,0 +1,334 @@
+//! End-to-end dispatcher tests with scripted fake providers.
+use super::*;
+use crate::providers::{RunOutcome, fake::Fake};
+
+type Act = Arc<dyn Fn(&Store, i64, usize) -> bool + Send + Sync>;
+
+/// The fake agent reads the topic ID from the prompt and succeeds if `act(store, topic, call_count)` returns true.
+fn fake(id: &'static str, st: Arc<Store>, delay_ms: u64, act: Act) -> Arc<dyn Provider> {
+    let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Arc::new(Fake {
+        id,
+        delay: Duration::from_millis(delay_ms),
+        script: Arc::new(move |r| {
+            let topic: i64 = r
+                .prompt
+                .split("topic ")
+                .nth(1)
+                .and_then(|s| s.split(')').next())
+                .unwrap()
+                .parse()
+                .unwrap();
+            let k = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let ok = act(&st, topic, k);
+            RunOutcome {
+                success: ok,
+                exit: if ok { 0 } else { 1 },
+                note: (!ok).then(|| "error".into()),
+                ..Default::default()
+            }
+        }),
+    })
+}
+
+fn setup(
+    mk: impl Fn(Arc<Store>) -> Vec<Arc<dyn Provider>>,
+    cfg: Config,
+) -> (Arc<Dispatcher>, Arc<Store>, CancellationToken) {
+    let st = Arc::new(Store::memory());
+    let d = Dispatcher::new(
+        st.clone(),
+        cfg,
+        std::env::temp_dir(),
+        Permissions::Workspace,
+        mk(st.clone()),
+        HashMap::new(),
+    );
+    let ct = CancellationToken::new();
+    tokio::spawn(d.clone().run_loop(ct.clone()));
+    (d, st, ct)
+}
+
+async fn until(mut f: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for the condition");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_loop_lead_delegates_worker_replies_lead_closes() {
+    let (d, st, ct) = setup(
+        |st| {
+            vec![
+                fake(
+                    "claude",
+                    st.clone(),
+                    20,
+                    Arc::new(|s, t, k| {
+                        if k == 0 {
+                            s.post(t, "claude", "codex", "do this").unwrap();
+                        } else {
+                            s.topic_done(t, "claude", "all done").unwrap();
+                        }
+                        true
+                    }),
+                ),
+                fake(
+                    "codex",
+                    st,
+                    20,
+                    Arc::new(|s, t, _| {
+                        s.post(t, "codex", "claude", "done").unwrap();
+                        true
+                    }),
+                ),
+            ]
+        },
+        Config::default(),
+    );
+    let t = d.ask("a task", None, None).unwrap();
+    until(|| st.topic(t).unwrap().unwrap().status == TopicStatus::Done).await;
+    assert_eq!(st.topic(t).unwrap().unwrap().spent, 3); // claude, codex, claude
+    ct.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn budget_stops_ping_pong() {
+    let (d, st, ct) = setup(
+        |st| {
+            vec![
+                fake(
+                    "claude",
+                    st.clone(),
+                    5,
+                    Arc::new(|s, t, _| {
+                        s.post(t, "claude", "codex", "ping").unwrap();
+                        true
+                    }),
+                ),
+                fake(
+                    "codex",
+                    st,
+                    5,
+                    Arc::new(|s, t, _| {
+                        s.post(t, "codex", "claude", "pong").unwrap();
+                        true
+                    }),
+                ),
+            ]
+        },
+        Config::default(),
+    );
+    let t = d.ask("endless loop", None, Some(4)).unwrap();
+    until(|| st.topic(t).unwrap().unwrap().status == TopicStatus::BudgetExhausted).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        st.topic(t).unwrap().unwrap().spent,
+        4,
+        "must stay within the turn budget"
+    );
+    d.resume_topic(t, Some(2)).unwrap();
+    until(|| st.topic(t).unwrap().unwrap().spent == 6).await;
+    ct.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_failures_degrade_agent() {
+    let (d, st, ct) = setup(
+        |st| {
+            vec![fake(
+                "claude",
+                st,
+                5,
+                Arc::new(|s, t, _| {
+                    let _ = (s, t);
+                    false
+                }),
+            )]
+        },
+        Config::default(),
+    );
+    let t = d.ask("x", None, None).unwrap();
+    until(|| {
+        st.agents()
+            .unwrap()
+            .iter()
+            .any(|a| a.id == "claude" && a.status == AgentStatus::Degraded)
+    })
+    .await;
+    d.store.post(t, "you", "claude", "try again").unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        st.topic(t).unwrap().unwrap().spent,
+        2,
+        "a degraded agent must not be nudged"
+    );
+    ct.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_runs_send_topic_to_human() {
+    let (d, st, ct) = setup(
+        |st| vec![fake("claude", st, 5, Arc::new(|_, _, _| true))],
+        Config::default(),
+    );
+    let t = d.ask("x", None, None).unwrap();
+    // The lead gets an idle nudge after one silent turn. A second silent turn triggers waiting_human.
+    until(|| st.topic(t).unwrap().unwrap().status == TopicStatus::WaitingHuman).await;
+    ct.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_human_pauses_and_user_reply_resumes() {
+    let (d, st, ct) = setup(
+        |st| {
+            vec![fake(
+                "claude",
+                st,
+                5,
+                Arc::new(|s, t, k| {
+                    if k == 0 {
+                        s.ask_human(t, "claude", "which one?").unwrap();
+                    } else {
+                        s.topic_done(t, "claude", "ok").unwrap();
+                    }
+                    true
+                }),
+            )]
+        },
+        Config::default(),
+    );
+    let t = d.ask("x", None, None).unwrap();
+    until(|| st.topic(t).unwrap().unwrap().status == TopicStatus::WaitingHuman).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        st.topic(t).unwrap().unwrap().spent,
+        1,
+        "agents must not wake while the topic is waiting_human"
+    );
+    d.user_say(t, "claude", "the second one").unwrap();
+    until(|| st.topic(t).unwrap().unwrap().status == TopicStatus::Done).await;
+    ct.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_cancels_running_agent_without_penalty() {
+    let (d, st, ct) = setup(
+        |st| vec![fake("claude", st, 30_000, Arc::new(|_, _, _| true))],
+        Config::default(),
+    );
+    let t = d.ask("x", None, None).unwrap();
+    until(|| {
+        st.agents()
+            .unwrap()
+            .iter()
+            .any(|a| a.status == AgentStatus::Running)
+    })
+    .await;
+    d.stop_topic(t).unwrap();
+    until(|| {
+        st.agents()
+            .unwrap()
+            .iter()
+            .all(|a| a.status == AgentStatus::Idle)
+    })
+    .await;
+    assert_eq!(st.agents().unwrap()[0].failures, 0);
+    assert_eq!(st.topic(t).unwrap().unwrap().status, TopicStatus::Stopped);
+    ct.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallelism_is_bounded_per_agent_and_overall() {
+    let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cur = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (p, c) = (peak.clone(), cur.clone());
+    let (d, st, ct) = setup(
+        move |st| {
+            let (p, c) = (p.clone(), c.clone());
+            vec![fake(
+                "claude",
+                st,
+                200,
+                Arc::new(move |s, t, _| {
+                    let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    p.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+                    s.post(t, "claude", "human", "ok").unwrap();
+                    c.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    true
+                }),
+            )]
+        },
+        Config::default(),
+    );
+    let a = d.ask("a", None, None).unwrap();
+    let b = d.ask("b", None, None).unwrap();
+    until(|| st.topic(a).unwrap().unwrap().spent >= 1 && st.topic(b).unwrap().unwrap().spent >= 1)
+        .await;
+    assert_eq!(
+        peak.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only one run at a time per agent"
+    );
+    ct.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_answering_nudge_with_status_does_not_loop() {
+    let (d, st, ct) = setup(
+        |st| {
+            vec![fake(
+                "claude",
+                st,
+                5,
+                Arc::new(|s, t, _| {
+                    s.post(t, "claude", "human", "status").unwrap();
+                    true
+                }),
+            )]
+        },
+        Config::default(),
+    );
+    let t = d.ask("x", None, None).unwrap();
+    until(|| st.topic(t).unwrap().unwrap().status == TopicStatus::WaitingHuman).await;
+    assert!(
+        st.topic(t).unwrap().unwrap().spent <= 2,
+        "the lead should be nudged only once"
+    );
+    ct.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_recovery_closes_orphans_and_resumes_from_state() {
+    let st = Arc::new(Store::memory());
+    let t = st.create_topic("x", "claude", 30).unwrap();
+    st.post(t, "you", "claude", "hello").unwrap();
+    st.run_start(t, "claude", 1, "", 0).unwrap();
+    st.set_agent_status("claude", AgentStatus::Running).unwrap();
+    // Simulate a restart by opening a new dispatcher on the same database.
+    let d = Dispatcher::new(
+        st.clone(),
+        Config::default(),
+        std::env::temp_dir(),
+        Permissions::Workspace,
+        vec![fake(
+            "claude",
+            st.clone(),
+            5,
+            Arc::new(|s, t, _| {
+                s.topic_done(t, "claude", "ok").unwrap();
+                true
+            }),
+        )],
+        HashMap::new(),
+    );
+    let ct = CancellationToken::new();
+    tokio::spawn(d.run_loop(ct.clone()));
+    until(|| st.topic(t).unwrap().unwrap().status == TopicStatus::Done).await;
+    assert!(st.runs_active(None).unwrap().is_empty());
+    ct.cancel();
+}

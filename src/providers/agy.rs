@@ -80,7 +80,6 @@ impl Provider for Agy {
                 .or(r.session),
             success: note.is_none(),
             exit: e.exit,
-            final_text: v["response"].as_str().map(str::to_string),
             note,
         })
     }

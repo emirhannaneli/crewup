@@ -43,13 +43,10 @@ impl Provider for Codex {
         ]);
         c.arg(&r.prompt);
         let e = exec(c, &r.log, r.timeout, &r.cancel).await?;
-        let (mut session, mut text, mut failed) = (r.session.clone(), None, None);
+        let (mut session, mut failed) = (r.session.clone(), None);
         for v in json_lines(&e.stdout) {
             match v["type"].as_str() {
                 Some("thread.started") => session = v["thread_id"].as_str().map(str::to_string),
-                Some("item.completed") if v["item"]["type"] == "agent_message" => {
-                    text = v["item"]["text"].as_str().map(str::to_string)
-                }
                 Some("turn.failed") => {
                     failed = Some(
                         v["error"]["message"]
@@ -69,7 +66,6 @@ impl Provider for Codex {
             session,
             success: note.is_none(),
             exit: e.exit,
-            final_text: text,
             note,
         })
     }

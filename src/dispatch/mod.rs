@@ -1,0 +1,282 @@
+//! The dispatcher uses persistent state to decide which agents to wake, calls their adapters and enforces limits.
+use crate::config::Config;
+use crate::providers::{Permissions, Provider, RunRequest};
+use crate::store::{AGENTS, AgentStatus, Store, TopicStatus};
+use anyhow::Result;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+struct Live {
+    agent: String,
+    topic: i64,
+    cancel: CancellationToken,
+}
+
+pub struct Dispatcher {
+    pub store: Arc<Store>,
+    pub cfg: Config,
+    pub project: PathBuf,
+    pub perms: Permissions,
+    pub providers: HashMap<String, Arc<dyn Provider>>,
+    /// Agent to MCP URL mapping
+    pub mcp_urls: HashMap<String, String>,
+    live: Mutex<HashMap<i64, Live>>,
+    /// Serialize ticks, stops, resumes and user messages so stopped topics cannot start new turns.
+    gate: Mutex<()>,
+}
+
+impl Dispatcher {
+    pub fn new(
+        store: Arc<Store>,
+        cfg: Config,
+        project: PathBuf,
+        perms: Permissions,
+        providers: Vec<Arc<dyn Provider>>,
+        mcp_urls: HashMap<String, String>,
+    ) -> Arc<Self> {
+        let providers = providers
+            .into_iter()
+            .map(|p| (p.id().to_string(), p))
+            .collect();
+        Arc::new(Self {
+            store,
+            cfg,
+            project,
+            perms,
+            providers,
+            mcp_urls,
+            live: Mutex::new(HashMap::new()),
+            gate: Mutex::new(()),
+        })
+    }
+
+    pub async fn run_loop(self: Arc<Self>, shutdown: CancellationToken) {
+        crate::providers::reap_orphans(
+            &self.project.join(".crewup/runs"),
+            &["claude", "codex", "agy"],
+        );
+        let _ = self.store.recover();
+        loop {
+            if let Err(e) = self.tick() {
+                tracing::error!("tick: {e:#}");
+            }
+            tokio::select! { _ = tokio::time::sleep(Duration::from_millis(250)) => {}, _ = shutdown.cancelled() => break }
+        }
+        self.stop_all();
+    }
+
+    fn gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn live(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Live>> {
+        self.live.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// A system note for the user; it wakes no agent.
+    fn note(&self, topic: i64, text: &str) -> Result<()> {
+        self.store.post(topic, "system", "human", text)?;
+        Ok(())
+    }
+
+    fn running(&self, agent: &str) -> bool {
+        self.live().values().any(|l| l.agent == agent)
+    }
+
+    pub fn tick(self: &Arc<Self>) -> Result<()> {
+        let _g = self.gate();
+        let agents = self.store.agents()?;
+        // Count live runs before reading `spent`. Since finish charges a turn before removing the run, we can overcount but never undercount.
+        let live_counts: HashMap<i64, i64> = {
+            let mut m = HashMap::new();
+            for l in self.live().values() {
+                *m.entry(l.topic).or_insert(0) += 1;
+            }
+            m
+        };
+        for t in self
+            .store
+            .topics()?
+            .into_iter()
+            .filter(|t| t.status == TopicStatus::Open)
+        {
+            let inflight = live_counts.get(&t.id).copied().unwrap_or(0);
+            if t.spent + inflight >= t.budget {
+                if inflight == 0 {
+                    self.store
+                        .set_topic_status(t.id, TopicStatus::BudgetExhausted)?;
+                    self.note(
+                        t.id,
+                        &format!(
+                            "Turn budget exhausted ({}/{}). Run `crew resume {}` to continue.",
+                            t.spent, t.budget, t.id
+                        ),
+                    )?;
+                }
+                continue;
+            }
+            let mut any_wakeable = false;
+            let mut spawned = 0;
+            for a in AGENTS {
+                if agents
+                    .iter()
+                    .any(|r| r.id == a && r.status == AgentStatus::Degraded)
+                {
+                    continue;
+                }
+                let (n, upto) = self.store.pending(a, t.id)?;
+                if n == 0 {
+                    continue;
+                }
+                any_wakeable = true;
+                if self.running(a) || self.live().len() >= self.cfg.max_parallel {
+                    continue;
+                }
+                if t.spent + inflight + spawned >= t.budget {
+                    continue;
+                }
+                self.spawn(a, t.id, n, upto)?;
+                spawned += 1;
+            }
+            if !any_wakeable && inflight == 0 && spawned == 0 {
+                self.idle(t.id, &t.lead, &agents)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// If the topic is still open and no one can wake up, nudge the lead once, then ask the user.
+    fn idle(&self, topic: i64, lead: &str, agents: &[crate::store::AgentRow]) -> Result<()> {
+        let lead_ok = agents
+            .iter()
+            .any(|r| r.id == lead && r.status != AgentStatus::Degraded);
+        if lead_ok && !self.store.idle_nudged(topic)? {
+            self.store.post(topic, "system", lead, "No one is working and the topic is still open. Call topic_done if the work is complete, or assign tasks if more work is needed. If the user needs to decide, call ask_human.")?;
+            self.store.set_idle_nudged(topic, true)?;
+        } else {
+            let wakeable: Vec<&str> = agents
+                .iter()
+                .filter(|r| r.status != AgentStatus::Degraded)
+                .map(|r| r.id.as_str())
+                .collect();
+            if self.store.park_if_idle(topic, &wakeable)? {
+                self.note(topic, "The loop stopped because there are no agents left to wake. Send a message to give the team direction.")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn(self: &Arc<Self>, agent: &str, topic: i64, n: i64, upto: i64) -> Result<()> {
+        let Some(provider) = self.providers.get(agent).cloned() else {
+            return Ok(());
+        };
+        let msg_before = self.store.last_msg_id(topic)?;
+        let run = self
+            .store
+            .run_start(topic, agent, upto, "", self.store.nudged(agent, topic)?)?;
+        let log = self.project.join(format!(".crewup/runs/{run}.log"));
+        self.store.set_run_log(run, &log.to_string_lossy())?;
+        self.store.mark_nudged(agent, topic, upto)?;
+        self.store.set_agent_status(agent, AgentStatus::Running)?;
+        let cancel = CancellationToken::new();
+        self.live().insert(
+            run,
+            Live {
+                agent: agent.into(),
+                topic,
+                cancel: cancel.clone(),
+            },
+        );
+        let me = self.clone();
+        let (agent, title) = (
+            agent.to_string(),
+            self.store
+                .topic(topic)?
+                .map(|t| t.title)
+                .unwrap_or_default(),
+        );
+        tokio::spawn(async move {
+            let prompt = format!(
+                "crewup: You have {n} new messages in \"{title}\" (topic {topic}). Read them with topic_read, do what is needed, post the result and stop."
+            );
+            let req = RunRequest {
+                project: me.project.clone(),
+                prompt,
+                session: me.store.session(topic, &agent).ok().flatten(),
+                timeout: Duration::from_secs(me.cfg.run_timeout_min * 60),
+                permissions: me.perms.clone(),
+                shell_allow: me.cfg.shell_allow.clone(),
+                mcp_url: me.mcp_urls.get(&agent).cloned().unwrap_or_default(),
+                log,
+                cancel,
+            };
+            let out = provider.run(req).await;
+            if let Err(e) = me.finish(run, &agent, topic, msg_before, out) {
+                tracing::error!("finish: {e:#}");
+            }
+            me.live().remove(&run);
+        });
+        Ok(())
+    }
+
+    fn finish(
+        &self,
+        run: i64,
+        agent: &str,
+        topic: i64,
+        msg_before: i64,
+        out: Result<crate::providers::RunOutcome>,
+    ) -> Result<()> {
+        let (ok, exit, note, session) = match out {
+            Ok(o) => (o.success, o.exit, o.note, o.session),
+            Err(e) => (false, -1, Some(format!("{e:#}")), None),
+        };
+        // A user cancellation does not count as an agent failure.
+        if note.as_deref() == Some(crate::providers::CANCELLED) {
+            self.store.rewind_run(run)?;
+            self.store.set_agent_status(agent, AgentStatus::Idle)?;
+            self.store.run_end(run, exit)?;
+            return Ok(());
+        }
+        if let Some(s) = session {
+            self.store.set_session(topic, agent, &s)?;
+        }
+        let Some((t, failures, nomsg, posted)) = self
+            .store
+            .finish_run(run, topic, agent, exit, !ok, msg_before)?
+        else {
+            return Ok(());
+        };
+        let alive = t.status == TopicStatus::Open;
+        if !ok {
+            let why = note.unwrap_or_else(|| "unknown error".into());
+            self.note(topic, &format!("{agent} run failed: {why}"))?;
+            if failures >= 2 {
+                self.store.set_agent_status(agent, AgentStatus::Degraded)?;
+                self.note(topic, &format!("{agent} failed {failures} times in a row. Its status is now 'degraded' and it will no longer be nudged."))?;
+                return Ok(());
+            }
+        } else {
+            if let Some(n) = note {
+                self.note(topic, &format!("{agent}: {n}"))?;
+            }
+            if !posted && alive {
+                self.note(
+                    topic,
+                    &format!("{agent} finished without posting a message."),
+                )?;
+                if nomsg >= 2 {
+                    self.store
+                        .set_topic_status(topic, TopicStatus::WaitingHuman)?;
+                }
+            }
+        }
+        self.store.set_agent_status(agent, AgentStatus::Idle)?;
+        Ok(())
+    }
+}
+
+mod actions;
+#[cfg(test)]
+mod tests;
