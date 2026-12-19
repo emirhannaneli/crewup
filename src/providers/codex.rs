@@ -10,8 +10,8 @@ impl Provider for Codex {
     async fn detect(&self) -> Detected {
         version_of("codex").await
     }
-    /// Codex'in MCP ayarı kullanıcı düzeyindedir; `crew init` onay alıp `setup` içinde yazar.
-    /// Başsız çalıştırmalar köprüyü `-c` ile çalıştırma başına verir, kullanıcı ayarına dokunmaz.
+    /// Codex stores MCP settings at the user level. After confirmation, `crew init` writes them in `setup`.
+    /// Headless runs pass the bridge via `-c` for each run, leaving user settings untouched.
     fn install_mcp(&self, _project: &Path, _url: &str) -> Result<()> {
         Ok(())
     }
@@ -23,9 +23,9 @@ impl Provider for Codex {
             c.args(["resume", s]);
         }
         c.arg("--json");
-        // `exec resume` --sandbox kabul etmez; her iki yolda da çalışan -c ile veriyoruz.
+        // `exec resume` rejects --sandbox, so use -c for both new and resumed sessions.
         let sandbox = match r.permissions {
-            // Codex kum havuzu 'komut izin listesi' ifade edemez: workspace ve workspace+shell aynı kum havuzuna düşer.
+            // The Codex sandbox cannot enforce a command allowlist, so workspace and workspace+shell use the same sandbox.
             Permissions::Workspace | Permissions::WorkspaceShell => "workspace-write",
             Permissions::Full => "danger-full-access",
         };
@@ -35,11 +35,11 @@ impl Provider for Codex {
             "-c",
             "approval_policy=\"never\"",
         ]);
-        c.args(["-c", &format!("mcp_servers.crewdeck.url=\"{}\"", r.mcp_url)]);
-        // approval_policy=never altında onay isteyen MCP çağrıları reddedilir; yalnızca köprü sunucusunu önceden onaylıyoruz.
+        c.args(["-c", &format!("mcp_servers.crewup.url=\"{}\"", r.mcp_url)]);
+        // approval_policy=never rejects MCP calls that need approval. Preapprove only the bridge server.
         c.args([
             "-c",
-            "mcp_servers.crewdeck.default_tools_approval_mode=\"approve\"",
+            "mcp_servers.crewup.default_tools_approval_mode=\"approve\"",
         ]);
         c.arg(&r.prompt);
         let e = exec(c, &r.log, r.timeout, &r.cancel).await?;
@@ -63,7 +63,7 @@ impl Provider for Codex {
         }
         let mut note = interruption(&e).or(failed);
         if note.is_none() && e.exit != 0 {
-            note = Some(format!("çıkış {}", e.exit));
+            note = Some(format!("exit code {}", e.exit));
         }
         Ok(RunOutcome {
             session,

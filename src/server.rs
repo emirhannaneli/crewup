@@ -1,4 +1,4 @@
-//! Tek HTTP sunucusu: ajan başına MCP adresi + küçük yönetim API'si.
+//! One HTTP server provides an MCP endpoint per agent and a small admin API.
 use crate::bridge::Bridge;
 use crate::dispatch::Dispatcher;
 use crate::store::{AGENTS, Store};
@@ -48,7 +48,7 @@ fn auth(a: &Admin, t: &str) -> Result<(), (StatusCode, String)> {
     if t == a.token {
         Ok(())
     } else {
-        Err((StatusCode::NOT_FOUND, "yok".into()))
+        Err((StatusCode::NOT_FOUND, "not found".into()))
     }
 }
 
@@ -64,7 +64,7 @@ async fn h_ask(State(a): St, Path(t): P, Json(b): Json<Value>) -> Res {
     let id = a
         .disp
         .ask(
-            b["text"].as_str().ok_or_else(|| bad("text yok"))?,
+            b["text"].as_str().ok_or_else(|| bad("missing text"))?,
             b["lead"].as_str(),
             b["budget"].as_i64(),
         )
@@ -76,9 +76,9 @@ async fn h_say(State(a): St, Path(t): P, Json(b): Json<Value>) -> Res {
     let id = a
         .disp
         .user_say(
-            b["topic"].as_i64().ok_or_else(|| bad("topic yok"))?,
+            b["topic"].as_i64().ok_or_else(|| bad("missing topic"))?,
             b["to"].as_str().unwrap_or("all"),
-            b["body"].as_str().ok_or_else(|| bad("body yok"))?,
+            b["body"].as_str().ok_or_else(|| bad("missing body"))?,
         )
         .map_err(bad)?;
     Ok(Json(json!({"message": id})))
@@ -95,7 +95,7 @@ async fn h_resume(State(a): St, Path(t): P, Json(b): Json<Value>) -> Res {
     auth(&a, &t)?;
     a.disp
         .resume_topic(
-            b["topic"].as_i64().ok_or_else(|| bad("topic yok"))?,
+            b["topic"].as_i64().ok_or_else(|| bad("missing topic"))?,
             b["budget"].as_i64(),
         )
         .map_err(bad)?;
@@ -118,7 +118,7 @@ pub fn admin_router(a: Admin) -> Router {
         .with_state(a)
 }
 
-/// Minimal HTTP istemcisi (yönetim API'si için); ek bağımlılık gerekmez.
+/// Minimal HTTP client for the admin API. Requires no extra dependencies.
 pub async fn call(port: u16, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
     let mut s = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -131,7 +131,7 @@ pub async fn call(port: u16, method: &str, path: &str, body: Option<&Value>) -> 
     s.read_to_string(&mut out).await?;
     let (head, body) = out
         .split_once("\r\n\r\n")
-        .ok_or_else(|| anyhow::anyhow!("geçersiz yanıt"))?;
+        .ok_or_else(|| anyhow::anyhow!("invalid response"))?;
     let ok = head.lines().next().is_some_and(|l| l.contains(" 200"));
     if !ok {
         anyhow::bail!("{}", body.trim());

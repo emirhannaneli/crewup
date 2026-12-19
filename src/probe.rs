@@ -1,5 +1,5 @@
-//! Aşama 0 denemesi: bir sağlayıcıyı gerçek CLI ile iki ardışık çalıştırmayla sınar.
-//! Geçer: ikinci çalıştırma birinci çalıştırmadaki sözcüğü hatırlar, köprü araçları çağrılır, git çalışır, konuşma kimliği yakalanır.
+//! Phase 0 probe using two consecutive runs of a provider's real CLI.
+//! Success requires word recall on the second run, bridge tool calls, working Git commands and a captured session ID.
 use crate::providers::{self, Permissions, RunRequest};
 use crate::store::Store;
 use anyhow::{Result, anyhow, bail};
@@ -11,8 +11,8 @@ pub async fn run(name: &str, yolo: bool) -> Result<()> {
     let provider = providers::all()
         .into_iter()
         .find(|p| p.id() == name)
-        .ok_or_else(|| anyhow!("bilinmeyen sağlayıcı: {name} (claude|codex|agy)"))?;
-    let dir = std::env::temp_dir().join(format!("crewdeck-probe-{name}-{}", std::process::id()));
+        .ok_or_else(|| anyhow!("unknown provider: {name} (claude|codex|agy)"))?;
+    let dir = std::env::temp_dir().join(format!("crewup-probe-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     for args in [
         &["init", "-q"][..],
@@ -37,7 +37,7 @@ pub async fn run(name: &str, yolo: bool) -> Result<()> {
             .await;
     });
 
-    let word = format!("ANANAS{}", std::process::id());
+    let word = format!("PINEAPPLE{}", std::process::id());
     let perms = if yolo {
         Permissions::Full
     } else {
@@ -57,20 +57,20 @@ pub async fn run(name: &str, yolo: bool) -> Result<()> {
     store.post(topic, "you", name, "probe")?;
     let t0 = Instant::now();
     let r1 = provider.run(mk(format!(
-        "Şu sözcüğü hatırla: {word}. Sonra: (1) `git status` komutunu çalıştır, (2) crewdeck MCP aracı `topic_read` ile topic {topic} oku, \
-         (3) crewdeck `post` aracıyla topic {topic}'e 'probe-1 ok' yaz. Sonunda yalnızca OK de."), None, 1)).await?;
-    println!("çalıştırma 1: {:?} süre {:?}", r1, t0.elapsed());
+        "Remember this word: {word}. Then (1) run `git status`, (2) use the crewup MCP tool `topic_read` to read topic {topic}, \
+         and (3) use the crewup `post` tool to send 'probe-1 ok' to topic {topic}. Finally, reply with just OK."), None, 1)).await?;
+    println!("run 1: {:?}, elapsed time: {:?}", r1, t0.elapsed());
     let sid = r1
         .session
         .clone()
-        .ok_or_else(|| anyhow!("konuşma kimliği yakalanamadı"))?;
+        .ok_or_else(|| anyhow!("could not capture the session ID"))?;
     let posted1 = store
         .messages(topic, 0)?
         .iter()
         .any(|m| m.sender == name && m.body.contains("probe-1"));
     let r2 = provider.run(mk(format!(
-        "Hangi sözcüğü hatırlamanı istemiştim? crewdeck `post` aracıyla topic {topic}'e 'probe-2 <sözcük>' yaz ve dur."), Some(sid.clone()), 2)).await?;
-    println!("çalıştırma 2: {:?}", r2);
+        "What word did I ask you to remember? Use the crewup `post` tool to send 'probe-2 <word>' to topic {topic} and stop."), Some(sid.clone()), 2)).await?;
+    println!("run 2: {:?}", r2);
     let posted2 = store
         .messages(topic, 0)?
         .iter()
@@ -78,7 +78,7 @@ pub async fn run(name: &str, yolo: bool) -> Result<()> {
     let sid2_same = r2.session.as_deref() == Some(sid.as_str());
     ct.cancel();
     println!(
-        "\nkonuşma kimliği yakalandı: {}\nMCP aracı çalıştı (post #1): {}\nikinci çalıştırma sözcüğü hatırladı (post #2): {}\naynı konuşma: {}\ngünlükler: {}",
+        "\nsession ID captured: {}\nMCP tool worked (post #1): {}\nsecond run recalled the word (post #2): {}\nsame session: {}\nlogs: {}",
         yn(true),
         yn(posted1),
         yn(posted2),
@@ -86,11 +86,11 @@ pub async fn run(name: &str, yolo: bool) -> Result<()> {
         dir.display()
     );
     if !(r1.success && r2.success && posted1 && posted2) {
-        bail!("probe BAŞARISIZ");
+        bail!("probe FAILED");
     }
-    println!("probe GEÇTİ");
+    println!("probe PASSED");
     Ok(())
 }
 fn yn(b: bool) -> &'static str {
-    if b { "evet" } else { "HAYIR" }
+    if b { "yes" } else { "NO" }
 }

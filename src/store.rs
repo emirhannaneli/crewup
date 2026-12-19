@@ -1,4 +1,4 @@
-//! SQLite durum katmanı. Tüm kararlar (kim uyanacak, hangi mesaj okundu) buradaki kalıcı durumdan türetilir.
+//! SQLite state store. Persistent state determines which agents to wake and which messages have been read.
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -69,7 +69,7 @@ pub struct AgentRow {
     pub failures: i64,
 }
 
-/// Bir kilit yolu `dir/**` gibi bir önek olabilir; önek ilişkisi varsa çakışır.
+/// Lock paths can be prefixes such as `dir/**`. Locks conflict when either path is a prefix of the other.
 fn norm(p: &str) -> &str {
     p.trim_end_matches('*').trim_end_matches('/')
 }
@@ -82,9 +82,9 @@ fn overlaps(a: &str, b: &str) -> bool {
         || a.starts_with(&format!("{b}/"))
 }
 
-/// Sistem notları ve insana giden mesajlar döngüyü canlandırmaz (aksi halde boşta dürtme kendini yeniden kurar).
+/// System notes and messages to the user must not restart the loop, or the idle nudge would keep rearming itself.
 fn recipient_wakes(from: &str, to: &str) -> bool {
-    from != "system" && to != "human"
+    from != "system" && to != "human" && to != from
 }
 
 fn topic_row(r: &rusqlite::Row) -> rusqlite::Result<Topic> {
@@ -138,10 +138,10 @@ impl Store {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Çökme sonrası toparlanma: yarım kalan çalıştırmaları kapat, ajanları boşa al.
+    /// Recover from a crash by closing interrupted runs and resetting running agents to idle.
     pub fn recover(&self) -> Result<usize> {
         let c = self.c();
-        // Yarım kalan turun mesajları "iletildi" sayılmasın: çökme sonrası aynı ajan yeniden dürtülür.
+        // Treat messages from interrupted turns as undelivered so the same agent gets nudged again after a crash.
         c.execute("UPDATE reads SET nudged=MIN(nudged, (SELECT MIN(r.nudged_before) FROM runs r WHERE r.ended IS NULL AND r.agent=reads.agent AND r.topic=reads.topic))
             WHERE EXISTS (SELECT 1 FROM runs r WHERE r.ended IS NULL AND r.agent=reads.agent AND r.topic=reads.topic)", [])?;
         let n = c.execute(
@@ -152,7 +152,7 @@ impl Store {
         Ok(n)
     }
 
-    // ---- topic / mesaj ----
+    // ---- topics and messages ----
     pub fn create_topic(&self, title: &str, lead: &str, budget: i64) -> Result<i64> {
         let c = self.c();
         c.execute(
@@ -191,14 +191,14 @@ impl Store {
             .optional()?
             .unwrap_or(false);
         if !exists {
-            bail!("topic {topic} yok");
+            bail!("topic {topic} not found");
         }
         c.execute(
             "INSERT INTO messages(topic,sender,recipient,body) VALUES(?1,?2,?3,?4)",
             params![topic, from, to, body],
         )?;
         let id = c.last_insert_rowid();
-        // Yeni bir mesaj döngüyü canlandırır; ajanın yazması sessiz-tur sayacını sıfırlar.
+        // A new message restarts the loop. An agent's post resets its silent turn count.
         if recipient_wakes(from, to) {
             c.execute("UPDATE topics SET idle_nudged=0 WHERE id=?1", [topic])?;
         }
@@ -215,7 +215,7 @@ impl Store {
         Ok(s.query_map(params![topic, since], msg_row)?
             .collect::<std::result::Result<_, _>>()?)
     }
-    /// Ajanın okuyabileceği (kendisine ya da herkese giden, kendisinin yazmadığı) mesaj koşulu.
+    /// Match messages sent directly to the agent or to everyone, excluding the agent's own messages.
     const FOR_AGENT: &'static str = "m.sender != ?1 AND (m.recipient = ?1 OR m.recipient = 'all')";
 
     pub fn inbox(&self, agent: &str) -> Result<Vec<(i64, String, i64)>> {
@@ -232,7 +232,7 @@ impl Store {
                 .collect::<std::result::Result<_, _>>()?,
         )
     }
-    /// Mesajları, işleri ve kilitleri döner; okunanları okundu sayar.
+    /// Return messages, tasks and locks and mark the returned messages as read.
     pub fn topic_read(
         &self,
         agent: &str,
@@ -241,7 +241,7 @@ impl Store {
     ) -> Result<(Topic, Vec<Msg>, Vec<Task>, Vec<Lock>)> {
         let t = self
             .topic(topic)?
-            .ok_or_else(|| anyhow::anyhow!("topic {topic} yok"))?;
+            .ok_or_else(|| anyhow::anyhow!("topic {topic} not found"))?;
         let msgs = self.messages(topic, since.unwrap_or(0))?;
         let c = self.c();
         if let Some(last) = msgs.last() {
@@ -278,7 +278,7 @@ impl Store {
         Ok((t, msgs, tasks, locks))
     }
 
-    // ---- işler ----
+    // ---- tasks ----
     pub fn task_create(
         &self,
         topic: i64,
@@ -300,12 +300,12 @@ impl Store {
                 topic,
                 "system",
                 a,
-                &format!("İş #{id} sana atandı: {title}"),
+                &format!("Task #{id} assigned to you: {title}"),
             )?;
         }
         Ok(id)
     }
-    /// Tek koşullu UPDATE: iki ajan aynı anda alırsa yalnızca biri kazanır.
+    /// A single conditional UPDATE ensures only one agent can claim the task at a time.
     pub fn task_claim(&self, task: i64, agent: &str) -> Result<()> {
         let c = self.c();
         let n = c.execute("UPDATE tasks SET owner=?2, status=CASE WHEN status='open' THEN 'in_progress' ELSE status END
@@ -319,9 +319,9 @@ impl Store {
             })
             .optional()?
         {
-            None => bail!("iş {task} yok"),
-            Some((Some(o), _)) => bail!("iş {task} zaten {o} tarafından alındı"),
-            Some((None, s)) => bail!("iş {task} alınamaz (durum: {s})"),
+            None => bail!("task {task} not found"),
+            Some((Some(o), _)) => bail!("{o} has already claimed task {task}"),
+            Some((None, s)) => bail!("cannot claim task {task} (status: {s})"),
         }
     }
     pub fn task_update(
@@ -332,7 +332,7 @@ impl Store {
         note: Option<&str>,
     ) -> Result<()> {
         if !["in_progress", "review", "done", "blocked"].contains(&status) {
-            bail!("geçersiz durum: {status}");
+            bail!("invalid status: {status}");
         }
         let (topic, title, creator, owner) = {
             let c = self.c();
@@ -351,10 +351,10 @@ impl Store {
                 )
                 .optional()?;
             let Some(row) = row else {
-                bail!("iş {task} yok")
+                bail!("task {task} not found")
             };
             if row.3.as_deref().is_some_and(|o| o != agent) {
-                bail!("iş {task} {} üzerinde", row.3.unwrap());
+                bail!("task {task} belongs to {}", row.3.unwrap());
             }
             c.execute(
                 "UPDATE tasks SET status=?2, owner=COALESCE(owner,?3) WHERE id=?1",
@@ -369,13 +369,13 @@ impl Store {
                 topic,
                 "system",
                 &creator,
-                &format!("İş #{task} ({title}) {status} durumunda ({agent}){n}"),
+                &format!("Task #{task} ({title}) now has status {status} ({agent}){n}"),
             )?;
         }
         Ok(())
     }
 
-    // ---- kilitler ----
+    // ---- locks ----
     pub fn lock_files(&self, topic: i64, agent: &str, paths: &[String]) -> Result<()> {
         let mut c = self.c();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -386,7 +386,7 @@ impl Store {
         };
         for p in paths {
             if let Some((hp, ho)) = held.iter().find(|(hp, ho)| ho != agent && overlaps(hp, p)) {
-                bail!("'{p}' kilitli: {ho} ('{hp}')");
+                bail!("'{p}' is locked by {ho} ('{hp}')");
             }
         }
         for p in paths {
@@ -443,7 +443,7 @@ impl Store {
         .collect()
     }
 
-    // ---- insan / bitiş ----
+    // ---- user input and completion ----
     pub fn ask_human(&self, topic: i64, agent: &str, question: &str) -> Result<()> {
         self.post(topic, agent, "human", question)?;
         self.set_topic_status(topic, "waiting_human")
@@ -451,19 +451,21 @@ impl Store {
     pub fn topic_done(&self, topic: i64, agent: &str, summary: &str) -> Result<()> {
         let t = self
             .topic(topic)?
-            .ok_or_else(|| anyhow::anyhow!("topic {topic} yok"))?;
+            .ok_or_else(|| anyhow::anyhow!("topic {topic} not found"))?;
         if t.lead != agent {
-            bail!("topic_done'u yalnızca lider ({}) çağırabilir", t.lead);
+            bail!("only the lead ({}) can call topic_done", t.lead);
         }
-        self.post(topic, agent, "human", &format!("TAMAMLANDI: {summary}"))?;
+        self.post(topic, agent, "human", &format!("DONE: {summary}"))?;
         self.set_topic_status(topic, "done")?;
         self.release_locks_of(topic)
     }
 
-    // ---- santral ----
-    /// (bekleyen mesaj sayısı, en büyük mesaj id) — dürtülmemiş mesajlar.
+    // ---- dispatcher ----
+    /// (count, highest message ID) for messages the agent has yet to be nudged about.
     pub fn pending(&self, agent: &str, topic: i64) -> Result<(i64, i64)> {
-        let c = self.c();
+        Self::pending_on(&self.c(), agent, topic)
+    }
+    fn pending_on(c: &Connection, agent: &str, topic: i64) -> Result<(i64, i64)> {
         let sql = format!(
             "SELECT COUNT(*), COALESCE(MAX(m.id),0) FROM messages m
             LEFT JOIN reads r ON r.agent=?1 AND r.topic=m.topic
@@ -471,6 +473,64 @@ impl Store {
             Self::FOR_AGENT
         );
         Ok(c.query_row(&sql, params![agent, topic], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+    /// Check for pending messages and set `waiting_human` under one lock so a new message keeps the topic open.
+    pub fn park_if_idle(&self, topic: i64, wakeable: &[&str]) -> Result<bool> {
+        let c = self.c();
+        for a in wakeable {
+            if Self::pending_on(&c, a, topic)?.0 > 0 {
+                return Ok(false);
+            }
+        }
+        let n = c.execute(
+            "UPDATE topics SET status='waiting_human' WHERE id=?1 AND status='open'",
+            [topic],
+        )?;
+        Ok(n == 1)
+    }
+    /// Close the run, charge one turn and update the outcome counters in a single transaction.
+    /// If the run already ended (e.g. during recovery), return None without changing anything.
+    pub fn finish_run(
+        &self,
+        run: i64,
+        topic: i64,
+        agent: &str,
+        exit: i32,
+        failed: bool,
+        msg_before: i64,
+    ) -> Result<Option<(Topic, i64, i64, bool)>> {
+        let c = self.c();
+        let tx = c.unchecked_transaction()?;
+        let n = tx.execute(
+            "UPDATE runs SET ended=unixepoch(), exit=?2 WHERE id=?1 AND ended IS NULL",
+            params![run, exit],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        tx.execute("UPDATE topics SET spent=spent+1 WHERE id=?1", [topic])?;
+        let posted: bool = tx.query_row(
+            "SELECT COUNT(*) FROM messages WHERE topic=?1 AND sender=?2 AND id>?3",
+            params![topic, agent, msg_before],
+            |r| r.get::<_, i64>(0),
+        )? > 0;
+        tx.execute(
+            "UPDATE agents SET failures = CASE WHEN ?2 THEN failures+1 ELSE 0 END,
+            nomsg = CASE WHEN ?2 THEN nomsg WHEN ?3 THEN 0 ELSE nomsg+1 END WHERE id=?1",
+            params![agent, failed, posted],
+        )?;
+        let (f, nm) = tx.query_row(
+            "SELECT failures,nomsg FROM agents WHERE id=?1",
+            [agent],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let t = tx.query_row(
+            &format!("SELECT {TOPIC_COLS} FROM topics WHERE id=?1"),
+            [topic],
+            topic_row,
+        )?;
+        tx.commit()?;
+        Ok(Some((t, f, nm, posted)))
     }
     pub fn mark_nudged(&self, agent: &str, topic: i64, upto: i64) -> Result<()> {
         self.c().execute(
@@ -506,7 +566,7 @@ impl Store {
         )?;
         Ok(())
     }
-    /// Çalıştırma sonucunu işler; yeni (failures, nomsg) döner.
+    /// Record the run outcome and return the updated (failures, nomsg) counts.
     pub fn record_outcome(&self, agent: &str, failed: bool, posted: bool) -> Result<(i64, i64)> {
         let c = self.c();
         c.execute(
@@ -575,7 +635,7 @@ impl Store {
             .optional()?
             .unwrap_or(0))
     }
-    /// Çalıştırma iptal edildi ya da yarıda kaldı: mesajlar yeniden iletilebilsin.
+    /// Allow redelivery of messages after a cancelled or interrupted run.
     pub fn rewind_run(&self, run: i64) -> Result<()> {
         self.c().execute(
             "UPDATE reads SET nudged=MIN(nudged,(SELECT nudged_before FROM runs WHERE id=?1))
@@ -611,7 +671,7 @@ impl Store {
         )?;
         Ok(())
     }
-    /// `since_msg` sonrasında `agent` bu topic'e gerçekten mesaj yazdı mı?
+    /// Did `agent` post to this topic after `since_msg`?
     pub fn posted_since(&self, topic: i64, agent: &str, since_msg: i64) -> Result<bool> {
         Ok(self.c().query_row(
             "SELECT COUNT(*) FROM messages WHERE topic=?1 AND sender=?2 AND id>?3",
@@ -626,7 +686,7 @@ impl Store {
             |r| r.get(0),
         )?)
     }
-    /// Ajanın en son çalıştırmasının günlük yolu (canlı çıktı için).
+    /// Path to the agent's most recent run log for live output.
     pub fn latest_run_log(&self, agent: &str) -> Result<Option<String>> {
         Ok(self
             .c()
@@ -681,8 +741,8 @@ mod tests {
     fn pending_follows_nudge_cursor() {
         let s = Store::memory();
         let t = s.create_topic("x", "claude", 30).unwrap();
-        s.post(t, "you", "claude", "merhaba").unwrap();
-        s.post(t, "claude", "all", "kendi mesajım").unwrap();
+        s.post(t, "you", "claude", "hello").unwrap();
+        s.post(t, "claude", "all", "my own message").unwrap();
         assert_eq!(s.pending("claude", t).unwrap().0, 1);
         assert_eq!(s.pending("codex", t).unwrap().0, 1);
         let (_, up) = s.pending("claude", t).unwrap();
@@ -690,15 +750,51 @@ mod tests {
         assert_eq!(s.pending("claude", t).unwrap().0, 0);
     }
     #[test]
+    fn self_addressed_post_does_not_rearm_idle_nudge() {
+        let s = Store::memory();
+        let t = s.create_topic("x", "claude", 30).unwrap();
+        s.set_idle_nudged(t, true).unwrap();
+        s.post(t, "claude", "claude", "note to self").unwrap();
+        assert!(s.idle_nudged(t).unwrap());
+        s.post(t, "claude", "codex", "real message").unwrap();
+        assert!(!s.idle_nudged(t).unwrap());
+    }
+    #[test]
+    fn park_if_idle_respects_a_message_that_just_arrived() {
+        let s = Store::memory();
+        let t = s.create_topic("x", "claude", 30).unwrap();
+        s.post(t, "you", "codex", "late message").unwrap();
+        assert!(!s.park_if_idle(t, &["claude", "codex"]).unwrap());
+        assert_eq!(s.topic(t).unwrap().unwrap().status, "open");
+        let (_, up) = s.pending("codex", t).unwrap();
+        s.mark_nudged("codex", t, up).unwrap();
+        assert!(s.park_if_idle(t, &["claude", "codex"]).unwrap());
+    }
+    #[test]
+    fn finish_run_is_atomic_and_idempotent() {
+        let s = Store::memory();
+        let t = s.create_topic("x", "claude", 30).unwrap();
+        let run = s.run_start(t, "codex", 0, "", 0).unwrap();
+        let r = s.finish_run(run, t, "codex", 0, false, 0).unwrap().unwrap();
+        assert_eq!(r.0.spent, 1);
+        assert!(
+            s.finish_run(run, t, "codex", 0, false, 0)
+                .unwrap()
+                .is_none(),
+            "second finish must not double-charge"
+        );
+        assert_eq!(s.topic(t).unwrap().unwrap().spent, 1);
+    }
+    #[test]
     fn recover_after_read_still_redelivers() {
         let s = Store::memory();
         let t = s.create_topic("x", "claude", 30).unwrap();
-        s.post(t, "you", "codex", "iş").unwrap();
+        s.post(t, "you", "codex", "task").unwrap();
         let before = s.nudged("codex", t).unwrap();
         let (_, up) = s.pending("codex", t).unwrap();
         s.run_start(t, "codex", up, "", before).unwrap();
         s.mark_nudged("codex", t, up).unwrap();
-        s.topic_read("codex", t, None).unwrap(); // ajan okudu: last_read ilerledi
+        s.topic_read("codex", t, None).unwrap(); // The agent read the message, advancing last_read.
         s.recover().unwrap();
         assert_eq!(s.pending("codex", t).unwrap().0, 1);
     }
@@ -706,7 +802,7 @@ mod tests {
     fn recover_rewinds_nudge_cursor_of_interrupted_runs() {
         let s = Store::memory();
         let t = s.create_topic("x", "claude", 30).unwrap();
-        s.post(t, "you", "codex", "iş").unwrap();
+        s.post(t, "you", "codex", "task").unwrap();
         let (_, up) = s.pending("codex", t).unwrap();
         s.mark_nudged("codex", t, up).unwrap();
         s.run_start(t, "codex", up, "", 0).unwrap();
@@ -715,17 +811,17 @@ mod tests {
         assert_eq!(
             s.pending("codex", t).unwrap().0,
             1,
-            "yarım kalan tur yeniden denenmeli"
+            "the interrupted turn should be retried"
         );
     }
     #[test]
     fn human_messages_wake_nobody_and_only_lead_finishes() {
         let s = Store::memory();
         let t = s.create_topic("x", "claude", 30).unwrap();
-        s.post(t, "codex", "human", "soru").unwrap();
+        s.post(t, "codex", "human", "question").unwrap();
         assert_eq!(s.pending("claude", t).unwrap().0, 0);
-        assert!(s.topic_done(t, "codex", "bitti").is_err());
-        s.topic_done(t, "claude", "bitti").unwrap();
+        assert!(s.topic_done(t, "codex", "finished").is_err());
+        s.topic_done(t, "claude", "finished").unwrap();
         assert_eq!(s.topic(t).unwrap().unwrap().status, "done");
     }
 }

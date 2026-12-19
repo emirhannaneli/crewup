@@ -10,7 +10,7 @@ pub struct Config {
     pub port: u16,
     pub run_timeout_min: u64,
     pub max_parallel: usize,
-    /// "workspace" | "workspace+shell" ("full" yalnızca `crew up --yolo` ile)
+    /// "workspace" | "workspace+shell" ("full" requires `crew up --yolo`)
     pub permission: String,
     pub shell_allow: Vec<String>,
 }
@@ -35,17 +35,17 @@ pub struct Project {
 
 impl Project {
     pub fn dir(&self) -> PathBuf {
-        self.root.join(".crewdeck")
+        self.root.join(".crewup")
     }
     pub fn db(&self) -> PathBuf {
-        self.dir().join("crewdeck.db")
+        self.dir().join("crewup.db")
     }
     pub fn token_path(&self) -> PathBuf {
         self.dir().join("token")
     }
     pub fn token(&self) -> Result<String> {
         Ok(std::fs::read_to_string(self.token_path())
-            .context("belirteç yok: önce `crew init` çalıştır")?
+            .context("missing token. Run `crew init` first")?
             .trim()
             .to_string())
     }
@@ -57,9 +57,11 @@ impl Project {
         ))
     }
     pub fn load(root: &Path) -> Result<Self> {
-        let f = root.join("crewdeck.toml");
+        let f = root.join("crewup.toml");
         let cfg = match std::fs::read_to_string(&f) {
-            Ok(s) => toml::from_str(&s).with_context(|| format!("{} okunamadı", f.display()))?,
+            Ok(s) => {
+                toml::from_str(&s).with_context(|| format!("could not read {}", f.display()))?
+            }
             Err(_) => Config::default(),
         };
         Ok(Self {
@@ -67,15 +69,15 @@ impl Project {
             cfg,
         })
     }
-    /// Çalışma dizininden yukarı doğru `crewdeck.toml` ya da `.crewdeck` arar.
+    /// Search the working directory and its parents for `crewup.toml` or `.crewup`.
     pub fn find() -> Result<Self> {
         let mut d = std::env::current_dir()?;
         loop {
-            if d.join("crewdeck.toml").exists() || d.join(".crewdeck").exists() {
+            if d.join("crewup.toml").exists() || d.join(".crewup").exists() {
                 return Self::load(&d);
             }
             if !d.pop() {
-                anyhow::bail!("crewdeck projesi bulunamadı; `crew init` çalıştır");
+                anyhow::bail!("crewup project not found. Run `crew init`");
             }
         }
     }

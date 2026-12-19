@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "crew",
     version,
-    about = "Claude Code, Codex ve Antigravity için yerel ekip ortamı"
+    about = "Local crew environment for Claude Code, Codex and Antigravity"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -28,23 +28,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Projeyi hazırlar: .crewdeck/, crewdeck.toml, MCP ayarları, kural blokları
+    /// Set up the project: .crewup/, crewup.toml, MCP configs, rule blocks
     Init {
         #[arg(long)]
         yes: bool,
         #[arg(long)]
         undo: bool,
     },
-    /// Kurulumu ve bağlantıları denetler
+    /// Check the installation and connections
     Doctor,
-    /// Köprüyü ve santrali başlatır, TUI'yi açar
+    /// Start the bridge and dispatcher and open the TUI
     Up {
         #[arg(long)]
         headless: bool,
         #[arg(long)]
         yolo: bool,
     },
-    /// Yeni topic açar ve lideri uyandırır
+    /// Open a new topic and wake the lead
     Ask {
         text: String,
         #[arg(long)]
@@ -52,7 +52,7 @@ enum Cmd {
         #[arg(long)]
         budget: Option<i64>,
     },
-    /// Kullanıcı olarak topic'e yazar
+    /// Post to a topic as the user
     Say {
         topic: i64,
         text: String,
@@ -74,7 +74,7 @@ enum Cmd {
         budget: Option<i64>,
     },
     Down,
-    /// Aşama 0: bir sağlayıcıyı gerçek CLI ile sınar (hafıza, MCP çağrısı, git)
+    /// Test one provider against its real CLI (memory, MCP call, git)
     Probe {
         provider: String,
         #[arg(long)]
@@ -83,7 +83,7 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
-    // `crew status | head` gibi boru kapanışlarında panik yerine sessiz çık.
+    // Exit quietly instead of panicking when a pipe closes (`crew status | head`).
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
@@ -103,7 +103,7 @@ async fn admin(
 ) -> Result<serde_json::Value> {
     let t = proj.token()?;
     if !server::is_up(proj.cfg.port, &t).await {
-        bail!("crew çalışmıyor; önce `crew up` (ya da `crew up --headless`)");
+        bail!("crew is not running; start it with `crew` or `crew up --headless`");
     }
     server::call(
         proj.cfg.port,
@@ -121,13 +121,13 @@ async fn run(cli: Cli) -> Result<()> {
             if undo {
                 setup::undo(&root)
             } else {
-                setup::init(&root, yes)
+                setup::init(&root, yes, false)
             }
         }
         Some(Cmd::Probe { provider, yolo }) => probe::run(&provider, yolo).await,
         Some(c) => with_project(c).await,
         None => {
-            let proj = Project::find()?;
+            let proj = auto_init().await?;
             if server::is_up(proj.cfg.port, &proj.token()?).await {
                 tui::run_client(proj).await
             } else {
@@ -141,7 +141,9 @@ async fn with_project(c: Cmd) -> Result<()> {
     let proj = Project::find()?;
     match c {
         Cmd::Doctor => {
-            setup::doctor(&proj).await?;
+            if !setup::doctor(&proj).await {
+                bail!("doctor found problems");
+            }
         }
         Cmd::Up { headless, yolo } => up(proj, headless, yolo).await?,
         Cmd::Ask { text, lead, budget } => {
@@ -152,7 +154,7 @@ async fn with_project(c: Cmd) -> Result<()> {
                 json!({"text": text, "lead": lead, "budget": budget}),
             )
             .await?;
-            println!("topic {} açıldı", r["topic"]);
+            println!("opened topic {}", r["topic"]);
         }
         Cmd::Say { topic, text, to } => {
             admin(
@@ -166,7 +168,7 @@ async fn with_project(c: Cmd) -> Result<()> {
         Cmd::Stop {
             topic: None,
             all: false,
-        } => bail!("hangi topic? `crew stop <topic>` ya da `crew stop --all`"),
+        } => bail!("which topic? Use `crew stop <topic>` or `crew stop --all`"),
         Cmd::Stop { topic, all } => {
             admin(
                 &proj,
@@ -218,15 +220,15 @@ pub fn fmt_ts(ts: i64) -> String {
 
 fn status(proj: &Project) -> Result<()> {
     let s = store::Store::open(&proj.db())?;
-    println!("Topic'ler:");
+    println!("Topics:");
     for t in s.topics()? {
         println!(
-            "  #{} {} [{}] tur {}/{} lider {}",
+            "  #{} {} [{}] turns {}/{} lead {}",
             t.id, t.title, t.status, t.spent, t.budget, t.lead
         );
         for k in s.tasks(t.id)? {
             println!(
-                "      iş #{} {} [{}] {}",
+                "      task #{} {} [{}] {}",
                 k.id,
                 k.title,
                 k.status,
@@ -234,11 +236,14 @@ fn status(proj: &Project) -> Result<()> {
             );
         }
     }
-    println!("Ajanlar:");
+    println!("Agents:");
     for a in s.agents()? {
-        println!("  {} {} (art arda hata {})", a.id, a.status, a.failures);
+        println!(
+            "  {} {} (consecutive failures: {})",
+            a.id, a.status, a.failures
+        );
     }
-    println!("Kilitler:");
+    println!("Locks:");
     for l in s.all_locks()? {
         println!("  {} ← {}", l.path, l.owner);
     }
@@ -248,9 +253,9 @@ fn status(proj: &Project) -> Result<()> {
 async fn up(proj: Project, headless: bool, yolo: bool) -> Result<()> {
     let token = proj.token()?;
     if server::is_up(proj.cfg.port, &token).await {
-        bail!("crew zaten çalışıyor (port {})", proj.cfg.port);
+        bail!("crew is already running on port {}", proj.cfg.port);
     }
-    let file = tracing_appender::rolling::never(proj.dir(), "crewdeck.log");
+    let file = tracing_appender::rolling::never(proj.dir(), "crewup.log");
     tracing_subscriber::fmt()
         .with_writer(file)
         .with_ansi(false)
@@ -261,12 +266,12 @@ async fn up(proj: Project, headless: bool, yolo: bool) -> Result<()> {
         match proj.cfg.permission.as_str() {
             "workspace" => providers::Permissions::Workspace,
             "workspace+shell" => providers::Permissions::WorkspaceShell,
-            o => bail!("crewdeck.toml: permission '{o}' geçersiz (full yalnızca --yolo ile)"),
+            o => bail!("crewup.toml: invalid permission '{o}' (full requires --yolo)"),
         }
     };
     if perms != providers::Permissions::Full {
         eprintln!(
-            "uyarı: codex komut izin listesi ifade edemez; {:?} düzeyinde kum havuzu (workspace-write) kullanılır: kabuk komutları proje klasörü içinde çalışabilir.",
+            "Warning: Codex does not support command allowlists. At the {:?} permission level, it uses the workspace-write sandbox, which allows shell commands to run in the project directory.",
             perms
         );
     }
@@ -286,7 +291,7 @@ async fn up(proj: Project, headless: bool, yolo: bool) -> Result<()> {
     let shutdown = CancellationToken::new();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", proj.cfg.port))
         .await
-        .map_err(|e| anyhow::anyhow!("127.0.0.1:{} dinlenemedi: {e}", proj.cfg.port))?;
+        .map_err(|e| anyhow::anyhow!("could not listen on 127.0.0.1:{}: {e}", proj.cfg.port))?;
     let app =
         server::mcp_router(st, &token, &shutdown).merge(server::admin_router(server::Admin {
             disp: disp.clone(),
@@ -302,7 +307,7 @@ async fn up(proj: Project, headless: bool, yolo: bool) -> Result<()> {
     let lp = tokio::spawn(disp.clone().run_loop(shutdown.clone()));
     if headless {
         println!(
-            "crew çalışıyor (port {}, izin: {:?}). Durdurmak için Ctrl-C ya da `crew down`.",
+            "crew is running (port {}, permissions: {:?}). Press Ctrl-C or run `crew down` to stop it.",
             proj.cfg.port, perms
         );
         tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = shutdown.cancelled() => {} }
@@ -314,11 +319,38 @@ async fn up(proj: Project, headless: bool, yolo: bool) -> Result<()> {
         )
         .await?
         {
-            println!("crew arka planda sürüyor. Durdurmak için `crew down`.");
+            println!("crew is still running in the background. Run `crew down` to stop it.");
             shutdown.cancelled().await;
         }
     }
     shutdown.cancel();
     let _ = lp.await;
     Ok(())
+}
+
+/// A bare `crew` initializes the project when needed and runs the doctor before opening the TUI.
+async fn auto_init() -> Result<Project> {
+    let root = match Project::find() {
+        Ok(p) => p.root,
+        Err(_) => std::env::current_dir()?,
+    };
+    if !setup::is_initialized(&root) {
+        if !setup::is_git_repo(&root) {
+            bail!(
+                "{} is not a git repository (Codex requires one); run `git init` first",
+                root.display()
+            );
+        }
+        println!("Setting up crewup in {} ...", root.display());
+        setup::init(&root, true, true)?;
+    }
+    let proj = Project::load(&root)?;
+    let token = proj.token()?;
+    if !server::is_up(proj.cfg.port, &token).await && !setup::doctor(&proj).await {
+        println!(
+            "\nSome checks failed (see above). Press Enter to continue anyway, Ctrl-C to abort."
+        );
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+    Ok(proj)
 }

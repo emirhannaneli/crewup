@@ -1,4 +1,5 @@
 /target
-.crewdeck/
+.crewup/
 .mcp.json
 .agents/mcp_config.json
+.claude/scheduled_tasks.lock

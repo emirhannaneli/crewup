@@ -1,6 +1,6 @@
 name: Release
-# Conventional commit'lerden semver: fix -> patch, feat -> minor, feat!/BREAKING CHANGE -> major.
-# release-please bir "release PR" açar; birleştirilince etiket + GitHub release oluşur ve ikililer eklenir.
+# Conventional Commits determine the version bump (fix -> patch, feat -> minor, feat! or BREAKING CHANGE -> major).
+# release-please opens a release PR. Merging it creates a tag and a GitHub release with binaries.
 on:
   push:
     branches: [main]
@@ -38,11 +38,11 @@ jobs:
       - run: cargo build --release --locked
       - name: Package
         run: |
-          name=crewdeck-${{ needs.release-please.outputs.tag }}-${{ matrix.target }}
-          mkdir "$name" && cp target/release/crew target/release/crewdeck README.md "$name"/
+          name=crewup-${{ needs.release-please.outputs.tag }}-${{ matrix.target }}
+          mkdir "$name" && cp target/release/crew target/release/crewup README.md "$name"/
           tar czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ needs.release-please.outputs.tag }}" crewdeck-*.tar.gz crewdeck-*.sha256 --clobber
+        run: gh release upload "${{ needs.release-please.outputs.tag }}" crewup-*.tar.gz crewup-*.sha256 --clobber

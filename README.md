@@ -1,33 +1,33 @@
-# crewdeck
+# crewup
 
-Aynı projede çalışan Claude Code, Codex ve Antigravity oturumlarının birbirine mesaj atıp iş bölümü yapabildiği yerel ekip ortamı. Tek Rust ikilisi: MCP köprüsü, uyandırma santrali ve TUI. Komut: `crew` (ya da `crewdeck`).
+crewup lets Claude Code, Codex and Antigravity sessions working on the same project exchange messages and divide up tasks locally. A single Rust binary includes the MCP bridge, dispatcher and terminal UI. Run it with `crew` or `crewup`.
 
-## Kurulum
+## Installation
 
 ```sh
-# hazır ikili (Linux/macOS, x86_64 ve arm64)
-sh -c "$(curl -fsSL https://raw.githubusercontent.com/emirhannaneli/crewdeck/main/install.sh)"
+# Install a prebuilt binary (Linux/macOS, x86_64 and arm64)
+sh -c "$(curl -fsSL https://raw.githubusercontent.com/emirhannaneli/crewup/main/install.sh)"
 
-# ya da kaynaktan
-cargo install --git https://github.com/emirhannaneli/crewdeck --locked
+# Or build from source
+cargo install --git https://github.com/emirhannaneli/crewup --locked
 ```
 
-Windows desteklenmiyor (süreç grubu ve `/proc` kullanımı).
+Windows is unsupported because crewup uses process groups and `/proc`.
 
-## Kullanım
+## Usage
 
 ```sh
-cd projen        # git deposu olmalı
-crew init        # .crewdeck/, crewdeck.toml, MCP ayarları, kural blokları
+cd your-project  # Must be a Git repository
+crew init        # Set up .crewup/, crewup.toml, MCP settings and rule blocks
 crew doctor
-crew             # köprüyü + santrali başlatır, TUI açar
-crew ask "login sayfasına 2FA ekle"
+crew             # Start the bridge and dispatcher and open the TUI
+crew ask "Add 2FA to the login page"
 ```
 
-Ayrıntı: `crew --help`.
+Run `crew --help` for details.
 
-## Sürümleme
+## Versioning
 
-[Conventional Commits](https://www.conventionalcommits.org) kullanılır; sürüm numarasını release-please belirler
-(`fix:` patch, `feat:` minor, `feat!:` / `BREAKING CHANGE` major). `main`'e her birleşmede bir release PR güncellenir;
-o PR birleştirilince etiket, GitHub release ve platform ikilileri oluşur.
+crewup follows [Conventional Commits](https://www.conventionalcommits.org). release-please determines the next version
+from commit messages (`fix:` for a patch, `feat:` for a minor release, and `feat!:` or `BREAKING CHANGE` for a major release).
+Each merge to `main` updates a release PR. Merging that PR creates a tag and a GitHub release with binaries for each supported platform.

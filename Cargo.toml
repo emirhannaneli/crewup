@@ -1,9 +1,9 @@
 [package]
-name = "crewdeck"
+name = "crewup"
 version = "0.1.0"
 edition = "2024"
 description = "Claude Code, Codex ve Antigravity için yerel ekip ortamı"
-repository = "https://github.com/emirhannaneli/crewdeck"
+repository = "https://github.com/emirhannaneli/crewup"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -30,7 +30,7 @@ tracing-subscriber = "0.3.24"
 uuid = "1.29.3"
 
 [[bin]]
-name = "crewdeck"
+name = "crewup"
 path = "src/main.rs"
 
 [[bin]]

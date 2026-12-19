@@ -1,4 +1,4 @@
-//! Betikle yönetilen sahte sağlayıcı: santral ve köprü gerçek CLI'lar olmadan test edilir.
+//! Scripted fake provider for testing the dispatcher and bridge without real CLIs.
 use super::*;
 
 pub type Script = dyn Fn(&RunRequest) -> RunOutcome + Send + Sync;
@@ -27,7 +27,7 @@ impl Provider for Fake {
         tokio::select! {
             _ = tokio::time::sleep(self.delay) => {}
             _ = r.cancel.cancelled() => return Ok(RunOutcome { exit: -1, note: Some(CANCELLED.into()), ..Default::default() }),
-            _ = tokio::time::sleep(r.timeout) => return Ok(RunOutcome { exit: -1, note: Some("zaman aşımı".into()), ..Default::default() }),
+            _ = tokio::time::sleep(r.timeout) => return Ok(RunOutcome { exit: -1, note: Some("timed out".into()), ..Default::default() }),
         }
         let mut o = (self.script)(&r);
         o.session.get_or_insert_with(|| format!("{}-sess", self.id));

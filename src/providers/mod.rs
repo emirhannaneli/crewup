@@ -1,4 +1,4 @@
-//! Sağlayıcı adaptörleri: santral sağlayıcıya özel hiçbir şey bilmez.
+//! Provider adapters keep provider-specific details out of the dispatcher.
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ pub struct RunRequest {
     pub session: Option<String>,
     pub timeout: Duration,
     pub permissions: Permissions,
-    /// `workspace+shell` düzeyinde izinli komutlar (örn. "git", "cargo").
+    /// Commands allowed at the `workspace+shell` level (e.g. "git", "cargo").
     pub shell_allow: Vec<String>,
     pub mcp_url: String,
     pub log: PathBuf,
@@ -44,7 +44,7 @@ pub struct RunOutcome {
     pub success: bool,
     pub exit: i32,
     pub final_text: Option<String>,
-    /// Başarısızlık nedeni (zaman aşımı, reddedilen izin vb.)
+    /// Reason for failure, such as a timeout or permission denial.
     pub note: Option<String>,
 }
 
@@ -58,7 +58,7 @@ pub struct Detected {
 pub trait Provider: Send + Sync {
     fn id(&self) -> &'static str;
     async fn detect(&self) -> Detected;
-    /// Etkileşimli oturumlar için proje düzeyinde MCP ayarı yazar (başsız çalıştırmalar kendi ayarını bayrakla verir).
+    /// Write project-level MCP settings for interactive sessions. Headless runs pass their own settings via flags.
     fn install_mcp(&self, project: &Path, url: &str) -> Result<()>;
     async fn run(&self, req: RunRequest) -> Result<RunOutcome>;
 }
@@ -79,7 +79,7 @@ pub struct Exec {
     pub cancelled: bool,
 }
 
-/// Alt süreci kendi süreç grubunda çalıştırır; zaman aşımı ya da iptalde tüm grubu öldürür.
+/// Run the child in its own process group and kill the whole group on timeout or cancellation.
 pub async fn exec(
     mut cmd: Command,
     log: &Path,
@@ -103,9 +103,9 @@ pub async fn exec(
     ));
     let mut child = cmd
         .spawn()
-        .map_err(|e| anyhow::anyhow!("başlatılamadı: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("failed to start process: {e}"))?;
     let pid = child.id();
-    // Santral SIGKILL ile ölürse alt süreç yetim kalır; yeniden açılışta `reap_orphans` bu dosyadan temizler.
+    // If SIGKILL leaves an orphaned child, `reap_orphans` uses this file to clean it up on restart.
     let pidfile = log.with_extension("pid");
     if let Some(p) = pid {
         let _ = std::fs::write(&pidfile, p.to_string());
@@ -145,7 +145,7 @@ pub async fn exec(
         _ = tokio::time::sleep(timeout) => { timed_out = true; kill_group(pid); let _ = child.wait().await; -1 }
         _ = cancel.cancelled() => { cancelled = true; kill_group(pid); let _ = child.wait().await; -1 }
     };
-    // Torunlar boruyu tutuyorsa sonsuza dek beklemeyelim.
+    // Avoid waiting forever if descendants keep the pipe open.
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
         let _ = t1.await;
         let _ = t2.await;
@@ -162,8 +162,8 @@ pub async fn exec(
     })
 }
 
-/// Önceki santralden kalan çalıştırmaları öldürür. PID yeniden kullanılmış olabilir:
-/// yalnızca komut satırı `names` içinden birini içeren süreçlerin grubu öldürülür.
+/// Kill runs left behind by the previous dispatcher. PIDs can be reused, so only kill
+/// a process group if the command line contains one of the entries in `names`.
 pub fn reap_orphans(runs_dir: &Path, names: &[&str]) -> usize {
     let mut n = 0;
     let Ok(rd) = std::fs::read_dir(runs_dir) else {
@@ -198,11 +198,11 @@ pub fn kill_group(pid: Option<u32>) {
     }
 }
 
-pub const CANCELLED: &str = "iptal edildi";
+pub const CANCELLED: &str = "cancelled";
 
 pub fn interruption(e: &Exec) -> Option<String> {
     if e.timed_out {
-        Some("zaman aşımı, süreç sonlandırıldı".into())
+        Some("process terminated after timeout".into())
     } else if e.cancelled {
         Some(CANCELLED.into())
     } else {
@@ -215,19 +215,19 @@ pub fn json_lines(s: &str) -> impl Iterator<Item = serde_json::Value> + '_ {
         .filter_map(|l| serde_json::from_str(l.trim()).ok())
 }
 
-/// JSON dosyasına bir `mcpServers.crewdeck` girdisi birleştirir; diğer anahtarlara dokunmaz.
+/// Merge an `mcpServers.crewup` entry into a JSON file, preserving all other keys.
 pub fn merge_mcp_json(path: &Path, entry: serde_json::Value) -> Result<()> {
     let mut v: serde_json::Value = match std::fs::read_to_string(path) {
         Ok(s) if !s.trim().is_empty() => serde_json::from_str(&s)?,
         _ => serde_json::json!({}),
     };
     v.as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("{} bir nesne değil", path.display()))?
+        .ok_or_else(|| anyhow::anyhow!("{} is not a JSON object", path.display()))?
         .entry("mcpServers")
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("mcpServers bir nesne değil"))?
-        .insert("crewdeck".into(), entry);
+        .ok_or_else(|| anyhow::anyhow!("mcpServers is not a JSON object"))?
+        .insert("crewup".into(), entry);
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -256,7 +256,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_kills_grandchildren() {
-        let log = std::env::temp_dir().join(format!("crewdeck-exec-{}.log", std::process::id()));
+        let log = std::env::temp_dir().join(format!("crewup-exec-{}.log", std::process::id()));
         let mut c = Command::new("sh");
         c.args(["-c", "sleep 300 & echo $!; wait"]);
         let cancel = CancellationToken::new();
@@ -273,14 +273,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
             unsafe { libc::kill(pid, 0) } != 0,
-            "torun süreç hâlâ yaşıyor"
+            "grandchild process is still running"
         );
     }
 
     #[test]
     fn reap_orphans_kills_only_matching_processes() {
         use std::os::unix::process::CommandExt;
-        let dir = std::env::temp_dir().join(format!("crewdeck-reap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crewup-reap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut a = std::process::Command::new("sleep")
             .arg("301")
@@ -294,17 +294,23 @@ mod tests {
             .unwrap();
         std::fs::write(dir.join("1.pid"), a.id().to_string()).unwrap();
         std::fs::write(dir.join("2.pid"), b.id().to_string()).unwrap();
-        // yalnızca "sleep 301" eşleşir
+        // Only "sleep 301" matches.
         assert_eq!(reap_orphans(&dir, &["301"]), 1);
-        assert!(a.wait().is_ok_and(|s| !s.success()), "eşleşen öldürülmeli");
-        assert!(b.try_wait().unwrap().is_none(), "eşleşmeyen yaşamalı");
+        assert!(
+            a.wait().is_ok_and(|s| !s.success()),
+            "the matching process should be killed"
+        );
+        assert!(
+            b.try_wait().unwrap().is_none(),
+            "the other process should still be running"
+        );
         let _ = b.kill();
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
     }
 
     #[tokio::test]
     async fn timeout_is_reported() {
-        let log = std::env::temp_dir().join(format!("crewdeck-exec2-{}.log", std::process::id()));
+        let log = std::env::temp_dir().join(format!("crewup-exec2-{}.log", std::process::id()));
         let mut c = Command::new("sleep");
         c.arg("30");
         let e = exec(

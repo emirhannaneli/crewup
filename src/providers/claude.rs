@@ -18,8 +18,8 @@ impl Provider for Claude {
     }
 
     async fn run(&self, r: RunRequest) -> Result<RunOutcome> {
-        // Başsız çalıştırma yalnızca köprüyü yükler (--strict-mcp-config): hızlı ve kullanıcının diğer MCP'lerinden bağımsız.
-        let cfg = r.project.join(".crewdeck/mcp/claude.json");
+        // Headless runs load only the bridge (--strict-mcp-config) for fast startup independent of the user's other MCP servers.
+        let cfg = r.project.join(".crewup/mcp/claude.json");
         merge_mcp_json(&cfg, serde_json::json!({"type": "http", "url": r.mcp_url}))?;
         let sid = r
             .session
@@ -33,7 +33,7 @@ impl Provider for Claude {
             .arg("--mcp-config")
             .arg(&cfg)
             .arg("--strict-mcp-config")
-            // Kullanıcı düzeyindeki hook ve izinler (komutu yeniden yazan hook gibi) izin listesiyle çakışır.
+            // User-level permissions and hooks, such as those that rewrite commands, can conflict with the allowlist.
             .args(["--setting-sources", "project,local"]);
         if r.session.is_some() {
             c.args(["--resume", &sid]);
@@ -46,11 +46,11 @@ impl Provider for Claude {
                     "--permission-mode",
                     "acceptEdits",
                     "--allowedTools",
-                    "mcp__crewdeck",
+                    "mcp__crewup",
                 ]);
             }
             Permissions::WorkspaceShell => {
-                let mut allow = vec!["mcp__crewdeck".to_string()];
+                let mut allow = vec!["mcp__crewup".to_string()];
                 allow.extend(r.shell_allow.iter().map(|x| format!("Bash({x}:*)")));
                 c.args(["--permission-mode", "acceptEdits", "--allowedTools"])
                     .arg(allow.join(","));
@@ -69,7 +69,7 @@ impl Provider for Claude {
         let mut note = interruption(&e);
         if note.is_none() && (e.exit != 0 || is_err) {
             note = Some(format!(
-                "çıkış {}: {}",
+                "exit code {}: {}",
                 e.exit,
                 v["result"]
                     .as_str()
@@ -77,10 +77,10 @@ impl Provider for Claude {
             ));
         }
         let success = note.is_none();
-        // Claude'da ret, tur içinde ajanın başka yoldan çözebildiği bir kısıttır: tur başarısız sayılmaz, yalnızca bildirilir.
+        // Claude can work around denials within a turn, so report them without marking the turn as failed.
         if success && denials > 0 {
             note = Some(format!(
-                "{denials} araç çağrısı izin nedeniyle reddedildi (izin düzeyini crewdeck.toml'dan genişletebilirsin)"
+                "Tool calls denied due to insufficient permissions: {denials}. You can grant more permissions in crewup.toml."
             ));
         }
         Ok(RunOutcome {

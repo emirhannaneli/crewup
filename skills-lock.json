@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "coding-principles": {
+      "commit": "53fb85d9a7ccb8003a01c8c9e2556138f2726a4f",
+      "computedHash": "c2e69be803ddd550ee5120828f1df568ce9594227a1d934bc2cd55e192307df8",
+      "skillPath": "skills/coding-principles/SKILL.md",
+      "source": "emirhannaneli/coding-principles",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

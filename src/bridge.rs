@@ -1,4 +1,4 @@
-//! MCP köprüsü: çağıranın kimliği adresten (/mcp/<belirteç>/<ajan>) gelir.
+//! The MCP bridge identifies the caller by URL (/mcp/<token>/<agent>).
 use crate::store::{AGENTS, Store};
 use rmcp::{
     ServerHandler,
@@ -35,16 +35,16 @@ fn e<T>(r: anyhow::Result<T>) -> Result<T, String> {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct TopicRead {
-    /// Topic numarası
+    /// Topic ID
     topic: i64,
-    /// Yalnızca bu mesaj numarasından sonrakiler
+    /// Return only messages after this message ID
     since: Option<i64>,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Post {
     topic: i64,
     body: String,
-    /// ajan adı (claude|codex|agy), "all" ya da "human"; boşsa all
+    /// Agent name (claude|codex|agy), "all" or "human". Defaults to "all".
     to: Option<String>,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -52,7 +52,7 @@ struct TaskCreate {
     topic: i64,
     title: String,
     detail: Option<String>,
-    /// atanacak ajan
+    /// Agent to assign the task to
     assignee: Option<String>,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -69,7 +69,7 @@ struct TaskUpdate {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct LockFiles {
     topic: i64,
-    /// dosya yolları ya da `dir/**` önekleri
+    /// File paths or directory prefixes such as `dir/**`
     paths: Vec<String>,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -89,7 +89,7 @@ struct TopicDone {
 
 #[tool_router]
 impl Bridge {
-    #[tool(description = "Okunmamış mesajı olan topic'leri ve sayılarını döner.")]
+    #[tool(description = "List topics with unread messages and the unread count for each.")]
     fn inbox(&self) -> Result<String, String> {
         let rows = e(self.store.inbox(&self.agent))?;
         Ok(js(&rows
@@ -98,7 +98,7 @@ impl Bridge {
             .collect::<Vec<_>>()))
     }
     #[tool(
-        description = "Topic'in mesajlarını, işlerini ve kilitlerini döner; okunanları okundu sayar."
+        description = "Return the topic's messages, tasks and locks. Mark the returned messages as read."
     )]
     fn topic_read(&self, Parameters(p): Parameters<TopicRead>) -> Result<String, String> {
         let (t, m, tasks, locks) = e(self.store.topic_read(&self.agent, p.topic, p.since))?;
@@ -106,20 +106,22 @@ impl Bridge {
             &serde_json::json!({"topic": t, "messages": m, "tasks": tasks, "locks": locks}),
         ))
     }
-    #[tool(description = "Topic'e mesaj yazar. `to`: ajan adı, 'all' ya da 'human'; boşsa 'all'.")]
+    #[tool(
+        description = "Post a message to a topic. Set `to` to an agent name, 'all' or 'human'. Defaults to 'all'."
+    )]
     fn post(&self, Parameters(p): Parameters<Post>) -> Result<String, String> {
         let to = p.to.unwrap_or_else(|| "all".into());
         if to != "all" && to != "human" && !AGENTS.contains(&to.as_str()) {
-            return Err(format!("bilinmeyen alıcı: {to}"));
+            return Err(format!("unknown recipient: {to}"));
         }
         let id = e(self.store.post(p.topic, &self.agent, &to, &p.body))?;
-        Ok(format!("mesaj {id} yazıldı"))
+        Ok(format!("posted message {id}"))
     }
-    #[tool(description = "İş açar; assignee verilirse o ajan uyandırılır.")]
+    #[tool(description = "Create a task and wake the assigned agent, if any.")]
     fn task_create(&self, Parameters(p): Parameters<TaskCreate>) -> Result<String, String> {
         if let Some(a) = &p.assignee {
             if !AGENTS.contains(&a.as_str()) {
-                return Err(format!("bilinmeyen ajan: {a}"));
+                return Err(format!("unknown agent: {a}"));
             }
         }
         let id = e(self.store.task_create(
@@ -129,43 +131,43 @@ impl Bridge {
             p.detail.as_deref().unwrap_or(""),
             p.assignee.as_deref(),
         ))?;
-        Ok(format!("iş {id} açıldı"))
+        Ok(format!("created task {id}"))
     }
-    #[tool(description = "İşi sahiplenir; başkası aldıysa reddedilir.")]
+    #[tool(description = "Claim a task. Fails if another agent has already claimed it.")]
     fn task_claim(&self, Parameters(p): Parameters<TaskClaim>) -> Result<String, String> {
         e(self.store.task_claim(p.task, &self.agent))?;
-        Ok("iş senin".into())
+        Ok("task claimed".into())
     }
-    #[tool(description = "İş durumunu günceller: in_progress, review, done, blocked.")]
+    #[tool(description = "Set the task status to in_progress, review, done or blocked.")]
     fn task_update(&self, Parameters(p): Parameters<TaskUpdate>) -> Result<String, String> {
         e(self
             .store
             .task_update(p.task, &self.agent, &p.status, p.note.as_deref()))?;
-        Ok("güncellendi".into())
+        Ok("task updated".into())
     }
     #[tool(
-        description = "Dosya ya da `dir/**` kilidi alır. Başkasında kilitliyse kimde olduğunu söyleyip reddeder. Kilit bildirimseldir: dosya sistemini kilitlemez."
+        description = "Lock files or a directory (`dir/**`). If another agent holds a conflicting lock, the request fails and identifies the owner. Locks are advisory and do not prevent filesystem changes."
     )]
     fn lock_files(&self, Parameters(p): Parameters<LockFiles>) -> Result<String, String> {
         e(self.store.lock_files(p.topic, &self.agent, &p.paths))?;
-        Ok("kilitlendi".into())
+        Ok("lock acquired".into())
     }
-    #[tool(description = "Kendi kilitlerini bırakır.")]
+    #[tool(description = "Release your own locks.")]
     fn unlock_files(&self, Parameters(p): Parameters<UnlockFiles>) -> Result<String, String> {
         let n = e(self.store.unlock_files(&self.agent, &p.paths))?;
-        Ok(format!("{n} kilit bırakıldı"))
+        Ok(format!("locks released: {n}"))
     }
     #[tool(
-        description = "Karar kullanıcıya aitse sorar; topic bekleme durumuna geçer ve döngü durur."
+        description = "Ask the user for a decision. The topic enters the waiting state and the loop pauses."
     )]
     fn ask_human(&self, Parameters(p): Parameters<AskHuman>) -> Result<String, String> {
         e(self.store.ask_human(p.topic, &self.agent, &p.question))?;
-        Ok("soru kullanıcıya iletildi; çalışmayı bitir".into())
+        Ok("question sent to the user. End this run.".into())
     }
-    #[tool(description = "Yalnızca lider: topic'i özetle kapatır.")]
+    #[tool(description = "Close the topic with a summary. Only the lead can do this.")]
     fn topic_done(&self, Parameters(p): Parameters<TopicDone>) -> Result<String, String> {
         e(self.store.topic_done(p.topic, &self.agent, &p.summary))?;
-        Ok("topic kapatıldı".into())
+        Ok("topic closed".into())
     }
 }
 

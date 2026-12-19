@@ -1,9 +1,12 @@
-//! Tek ekranlı TUI: durumu SQLite'tan okur, eylemleri yönetim API'siyle yapar.
+//! Single-screen TUI that reads state from SQLite and sends actions through the admin API.
 use crate::config::Project;
 use crate::server::call;
 use crate::store::{AGENTS, AgentRow, Lock, Msg, Store, Task, Topic};
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -22,6 +25,26 @@ enum Panel {
     Messages,
     Crew,
 }
+#[derive(PartialEq, Clone, Copy)]
+enum Act {
+    New,
+    Say,
+    Stop,
+    Resume,
+    Live,
+    Quit,
+    Help,
+}
+const BUTTONS: [(&str, char, Act); 7] = [
+    ("New", 'n', Act::New),
+    ("Write", 'i', Act::Say),
+    ("Stop", 's', Act::Stop),
+    ("Resume", 'r', Act::Resume),
+    ("Live", 'l', Act::Live),
+    ("Quit", 'q', Act::Quit),
+    ("Help", '?', Act::Help),
+];
+
 enum Mode {
     Normal,
     Say,
@@ -47,6 +70,11 @@ struct App {
     live_log: Option<String>,
     prev_status: HashMap<i64, String>,
     flash: String,
+    /// Click targets, refreshed on every draw.
+    r_topics: Rect,
+    r_msgs: Rect,
+    r_crew: Rect,
+    buttons: Vec<(Rect, Act)>,
 }
 
 pub fn agent_color(a: &str) -> Color {
@@ -97,6 +125,10 @@ impl App {
             live_log: None,
             prev_status: HashMap::new(),
             flash: String::new(),
+            r_topics: Rect::default(),
+            r_msgs: Rect::default(),
+            r_crew: Rect::default(),
+            buttons: vec![],
         };
         a.refresh()?;
         a.prev_status = a.topics.iter().map(|t| (t.id, t.status.clone())).collect();
@@ -126,7 +158,7 @@ impl App {
         self.agents = self.store.agents()?;
         Ok(())
     }
-    /// Kullanıcıdan karar bekleyen topic'ler zil çalar.
+    /// Ring the bell when a topic needs a decision from the user.
     fn bell(&mut self) -> bool {
         let mut ring = false;
         for t in &self.topics {
@@ -154,7 +186,7 @@ impl App {
         };
         self.flash = match r {
             Ok(_) => String::new(),
-            Err(e) => format!("hata: {e}"),
+            Err(e) => format!("error: {e}"),
         };
     }
     async fn submit(&mut self) {
@@ -188,7 +220,7 @@ impl App {
             _ => {}
         }
     }
-    /// Seçili ajanın canlı çıktısının son satırları.
+    /// Last few lines of live output from the selected agent.
     fn log_tail(&self, h: usize) -> Vec<String> {
         let Some(a) = self
             .live_log
@@ -198,7 +230,7 @@ impl App {
             return vec![];
         };
         let Ok(Some(p)) = self.store.latest_run_log(a) else {
-            return vec!["(çalıştırma yok)".into()];
+            return vec!["(no runs)".into()];
         };
         let s = std::fs::read_to_string(p).unwrap_or_default();
         let lines: Vec<String> = s.lines().map(str::to_string).collect();
@@ -280,13 +312,13 @@ impl App {
                 let _ = w;
                 (
                     format!(
-                        "#{} {} ── {} · tur {}/{}",
+                        "#{} {} ── {} · turns {}/{}",
                         t.id, t.title, t.status, t.spent, t.budget
                     ),
                     ls,
                 )
             }
-            None => ("Mesajlar — `n` ile yeni istek aç".into(), vec![]),
+            None => ("Messages — press `n` to start a new request".into(), vec![]),
         };
         let inner_h = cols[1].height.saturating_sub(2) as usize;
         let total: usize = lines
@@ -377,29 +409,44 @@ impl App {
             right[2],
         );
 
-        let (prompt, hint) = match self.mode {
-            Mode::Say => ("mesaj (@claude, @codex, @agy)> ", ""),
-            Mode::New => ("yeni istek> ", ""),
-            Mode::Budget => ("kaç tur bütçe? (boş = varsayılan)> ", ""),
-            Mode::Normal => (
-                "",
-                "n yeni  i yaz  s durdur  r devam  l canlı çıktı  q çık  ? yardım",
-            ),
+        let prompt = match self.mode {
+            Mode::Say => "message (@claude, @codex, @agy)> ",
+            Mode::New => "new request> ",
+            Mode::Budget => "how many turns? (empty = default)> ",
+            Mode::Normal => "",
         };
-        let warn = if self.yolo {
-            " ⚠ FULL İZİN (--yolo) "
-        } else {
-            ""
-        };
+        self.buttons.clear();
         let line = if matches!(self.mode, Mode::Normal) {
-            Line::from(vec![
-                Span::styled(warn, Style::default().bg(Color::Red).fg(Color::White)),
-                Span::raw(format!(" {hint} {}", self.flash)),
-            ])
+            let mut spans = vec![];
+            let mut x = rows[1].x + 1;
+            if self.yolo {
+                let w = " ⚠ FULL PERMISSIONS (--yolo) ";
+                x += w.chars().count() as u16;
+                spans.push(Span::styled(
+                    w,
+                    Style::default().bg(Color::Red).fg(Color::White),
+                ));
+            }
+            for (label, key, act) in BUTTONS {
+                let t = format!(" {key} {label} ");
+                let w = t.chars().count() as u16;
+                self.buttons.push((Rect::new(x, rows[1].y + 1, w, 1), act));
+                spans.push(Span::styled(
+                    t,
+                    Style::default().bg(Color::DarkGray).fg(Color::White),
+                ));
+                spans.push(Span::raw(" "));
+                x += w + 1;
+            }
+            spans.push(Span::raw(self.flash.clone()));
+            Line::from(spans)
         } else {
             Line::from(format!("{prompt}{}", self.input))
         };
         f.render_widget(Paragraph::new(line).block(Block::bordered()), rows[1]);
+        self.r_topics = cols[0];
+        self.r_msgs = cols[1];
+        self.r_crew = right[0];
 
         if self.live_log.is_some() {
             let area = centered(f.area(), 80, 70);
@@ -409,7 +456,9 @@ impl App {
             f.render_widget(
                 Paragraph::new(self.log_tail(h).join("\n"))
                     .wrap(Wrap { trim: false })
-                    .block(Block::bordered().title(format!("{a} canlı çıktı (l: kapat)"))),
+                    .block(
+                        Block::bordered().title(format!("{a} live output (click or l to close)")),
+                    ),
                 area,
             );
         }
@@ -435,7 +484,112 @@ fn centered(r: Rect, px: u16, py: u16) -> Rect {
         .split(v[1])[1]
 }
 
-/// `true` dönerse süreç TUI kapandıktan sonra arka planda sürer.
+/// A return value of `true` keeps the process running in the background after the TUI closes.
+fn key_act(c: char) -> Option<Act> {
+    BUTTONS.iter().find(|b| b.1 == c).map(|b| b.2)
+}
+
+impl App {
+    fn move_topic(&mut self, delta: isize) {
+        let n = self.topics.len() as isize;
+        if n > 0 {
+            let i = (self.sel.selected().unwrap_or(0) as isize + delta).clamp(0, n - 1);
+            self.sel.select(Some(i as usize));
+            self.scroll = 0;
+        }
+    }
+    /// Runs a toolbar action (key or click). `Some(keep)` means quit.
+    async fn act(
+        &mut self,
+        term: &mut DefaultTerminal,
+        in_process: bool,
+        a: Act,
+    ) -> Result<Option<bool>> {
+        match a {
+            Act::Quit => {
+                if !in_process {
+                    return Ok(Some(true));
+                }
+                if let Some(keep) = ask_keep(term)? {
+                    return Ok(Some(keep));
+                }
+            }
+            Act::New => self.mode = Mode::New,
+            Act::Say => {
+                if self.cur().is_some() {
+                    self.mode = Mode::Say
+                }
+            }
+            Act::Stop => {
+                if let Some(id) = self.cur().map(|t| t.id) {
+                    self.admin("stop", json!({"topic": id})).await
+                }
+            }
+            Act::Resume => {
+                if self.cur().is_some() {
+                    self.mode = Mode::Budget
+                }
+            }
+            Act::Live => {
+                self.live_log = if self.live_log.is_some() {
+                    None
+                } else {
+                    Some(String::new())
+                }
+            }
+            Act::Help => {
+                self.flash = "click a panel or button · Tab/j/k navigate · wheel scrolls".into()
+            }
+        }
+        Ok(None)
+    }
+
+    /// Click on a panel: focus it and select the row under the cursor.
+    fn select_at(&mut self, x: u16, y: u16) {
+        let hit = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+        let row = |r: Rect| (y.saturating_sub(r.y + 1)) as usize;
+        if hit(self.r_topics) {
+            self.panel = Panel::Topics;
+            let i = row(self.r_topics) + self.sel.offset();
+            if y > self.r_topics.y && i < self.topics.len() {
+                self.sel.select(Some(i));
+                self.scroll = 0;
+            }
+        } else if hit(self.r_msgs) {
+            self.panel = Panel::Messages;
+            if self.cur().is_some() {
+                self.mode = Mode::Say;
+            }
+        } else if hit(self.r_crew) {
+            self.panel = Panel::Crew;
+            let i = row(self.r_crew);
+            if y > self.r_crew.y && i < AGENTS.len() {
+                self.agent_sel = i;
+            }
+        }
+    }
+
+    async fn click(
+        &mut self,
+        term: &mut DefaultTerminal,
+        in_process: bool,
+        x: u16,
+        y: u16,
+    ) -> Result<Option<bool>> {
+        let hit = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+        if let Some((_, a)) = self.buttons.iter().find(|(r, _)| hit(*r)).copied() {
+            return self.act(term, in_process, a).await;
+        }
+        if self.live_log.is_some() {
+            self.live_log = None;
+            return Ok(None);
+        }
+        self.select_at(x, y);
+        Ok(None)
+    }
+}
+
+/// Returns true when the process should keep running in the background after the TUI closes.
 async fn event_loop(term: &mut DefaultTerminal, app: &mut App, in_process: bool) -> Result<bool> {
     loop {
         app.refresh()?;
@@ -446,110 +600,104 @@ async fn event_loop(term: &mut DefaultTerminal, app: &mut App, in_process: bool)
         if !event::poll(Duration::from_millis(150))? {
             continue;
         }
-        let Event::Key(KeyEvent {
-            code, modifiers, ..
-        }) = event::read()?
-        else {
-            continue;
-        };
-        if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
-            return Ok(false);
-        }
-        match app.mode {
-            Mode::Normal => match code {
-                KeyCode::Char('q') => {
-                    if !in_process {
-                        return Ok(true);
-                    }
-                    if let Some(keep) = ask_keep(term)? {
+        match event::read()? {
+            Event::Mouse(m) if matches!(app.mode, Mode::Normal) => match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(keep) = app.click(term, in_process, m.column, m.row).await? {
                         return Ok(keep);
                     }
                 }
-                KeyCode::Tab => {
-                    app.panel = match app.panel {
-                        Panel::Topics => Panel::Messages,
-                        Panel::Messages => Panel::Crew,
-                        Panel::Crew => Panel::Topics,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    let up = m.kind == MouseEventKind::ScrollUp;
+                    let over = |r: Rect| {
+                        m.column >= r.x
+                            && m.column < r.x + r.width
+                            && m.row >= r.y
+                            && m.row < r.y + r.height
+                    };
+                    if over(app.r_msgs) {
+                        app.scroll = if up {
+                            app.scroll + 3
+                        } else {
+                            app.scroll.saturating_sub(3)
+                        };
+                    } else if over(app.r_topics) {
+                        app.move_topic(if up { -1 } else { 1 });
                     }
                 }
-                KeyCode::Char('j') | KeyCode::Down => match app.panel {
-                    Panel::Topics => {
-                        let n = app.topics.len();
-                        if n > 0 {
-                            app.sel
-                                .select(Some((app.sel.selected().unwrap_or(0) + 1).min(n - 1)));
-                            app.scroll = 0;
+                _ => {}
+            },
+            Event::Key(KeyEvent {
+                code, modifiers, ..
+            }) => {
+                if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
+                    return Ok(false);
+                }
+                match app.mode {
+                    Mode::Normal => match code {
+                        KeyCode::Char(c) if key_act(c).is_some() => {
+                            if let Some(keep) =
+                                app.act(term, in_process, key_act(c).unwrap()).await?
+                            {
+                                return Ok(keep);
+                            }
                         }
-                    }
-                    Panel::Messages => app.scroll = app.scroll.saturating_sub(1),
-                    Panel::Crew => app.agent_sel = (app.agent_sel + 1).min(AGENTS.len() - 1),
-                },
-                KeyCode::Char('k') | KeyCode::Up => match app.panel {
-                    Panel::Topics => {
-                        app.sel
-                            .select(Some(app.sel.selected().unwrap_or(0).saturating_sub(1)));
-                        app.scroll = 0;
-                    }
-                    Panel::Messages => app.scroll += 1,
-                    Panel::Crew => app.agent_sel = app.agent_sel.saturating_sub(1),
-                },
-                KeyCode::Char('n') => app.mode = Mode::New,
-                KeyCode::Char('i') | KeyCode::Enter => {
-                    if app.cur().is_some() {
-                        app.mode = Mode::Say
-                    }
+                        KeyCode::Enter => {
+                            app.act(term, in_process, Act::Say).await?;
+                        }
+                        KeyCode::Tab => {
+                            app.panel = match app.panel {
+                                Panel::Topics => Panel::Messages,
+                                Panel::Messages => Panel::Crew,
+                                Panel::Crew => Panel::Topics,
+                            }
+                        }
+                        KeyCode::Char('j') | KeyCode::Down => match app.panel {
+                            Panel::Topics => app.move_topic(1),
+                            Panel::Messages => app.scroll = app.scroll.saturating_sub(1),
+                            Panel::Crew => {
+                                app.agent_sel = (app.agent_sel + 1).min(AGENTS.len() - 1)
+                            }
+                        },
+                        KeyCode::Char('k') | KeyCode::Up => match app.panel {
+                            Panel::Topics => app.move_topic(-1),
+                            Panel::Messages => app.scroll += 1,
+                            Panel::Crew => app.agent_sel = app.agent_sel.saturating_sub(1),
+                        },
+                        KeyCode::Esc => app.live_log = None,
+                        _ => {}
+                    },
+                    _ => match code {
+                        KeyCode::Esc => {
+                            app.mode = Mode::Normal;
+                            app.input.clear();
+                        }
+                        KeyCode::Enter => app.submit().await,
+                        KeyCode::Backspace => {
+                            app.input.pop();
+                        }
+                        KeyCode::Char(c) => app.input.push(c),
+                        _ => {}
+                    },
                 }
-                KeyCode::Char('s') => {
-                    if let Some(id) = app.cur().map(|t| t.id) {
-                        app.admin("stop", json!({"topic": id})).await
-                    }
-                }
-                KeyCode::Char('r') => {
-                    if app.cur().is_some() {
-                        app.mode = Mode::Budget
-                    }
-                }
-                KeyCode::Char('l') => {
-                    app.live_log = if app.live_log.is_some() {
-                        None
-                    } else {
-                        Some(String::new())
-                    }
-                }
-                KeyCode::Char('?') => app.flash =
-                    "Tab panel · j/k gez · n yeni · i yaz · s durdur · r devam · l çıktı · q çık"
-                        .into(),
-                KeyCode::Esc => app.live_log = None,
-                _ => {}
-            },
-            _ => match code {
-                KeyCode::Esc => {
-                    app.mode = Mode::Normal;
-                    app.input.clear();
-                }
-                KeyCode::Enter => app.submit().await,
-                KeyCode::Backspace => {
-                    app.input.pop();
-                }
-                KeyCode::Char(c) => app.input.push(c),
-                _ => {}
-            },
+            }
+            _ => {}
         }
     }
 }
 
-/// Some(true) arka planda sürsün, Some(false) kapat, None geri dön.
+/// Some(true): keep running in the background, Some(false): shut down, None: go back.
 fn ask_keep(term: &mut DefaultTerminal) -> Result<Option<bool>> {
     loop {
         term.draw(|f| {
             let a = centered(f.area(), 50, 20);
             f.render_widget(ratatui::widgets::Clear, a);
-            f.render_widget(Paragraph::new("Süreç arka planda sürsün mü?\n\ne = evet (köprü ve santral çalışır)\nh = hayır (kapat)\nEsc = geri").block(Block::bordered().title("Çık")), a);
+            f.render_widget(Paragraph::new("Keep crew running in the background?\n\ny = yes (bridge and dispatcher keep running)\nn = no (shut down)\nEsc = go back").block(Block::bordered().title("Quit")), a);
         })?;
         if let Event::Key(k) = event::read()? {
             match k.code {
-                KeyCode::Char('e') => return Ok(Some(true)),
-                KeyCode::Char('h') => return Ok(Some(false)),
+                KeyCode::Char('y') => return Ok(Some(true)),
+                KeyCode::Char('n') => return Ok(Some(false)),
                 KeyCode::Esc => return Ok(None),
                 _ => {}
             }
@@ -557,11 +705,21 @@ fn ask_keep(term: &mut DefaultTerminal) -> Result<Option<bool>> {
     }
 }
 
+fn enter() -> DefaultTerminal {
+    let t = ratatui::init();
+    let _ = crossterm::execute!(std::io::stdout(), EnableMouseCapture);
+    t
+}
+fn leave() {
+    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+}
+
 pub async fn run(proj: Project, yolo: bool, shutdown: CancellationToken) -> Result<bool> {
     let mut app = App::new(proj, yolo)?;
-    let mut term = ratatui::init();
+    let mut term = enter();
     let r = event_loop(&mut term, &mut app, true).await;
-    ratatui::restore();
+    leave();
     let keep = r?;
     if !keep {
         shutdown.cancel();
@@ -571,9 +729,9 @@ pub async fn run(proj: Project, yolo: bool, shutdown: CancellationToken) -> Resu
 
 pub async fn run_client(proj: Project) -> Result<()> {
     let mut app = App::new(proj, false)?;
-    let mut term = ratatui::init();
+    let mut term = enter();
     let r = event_loop(&mut term, &mut app, false).await;
-    ratatui::restore();
+    leave();
     r.map(|_| ())
 }
 
@@ -584,17 +742,17 @@ mod tests {
 
     #[test]
     fn renders_topics_messages_and_alerts() {
-        let dir = std::env::temp_dir().join(format!("crewdeck-tui-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join(".crewdeck")).unwrap();
+        let dir = std::env::temp_dir().join(format!("crewup-tui-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".crewup")).unwrap();
         let proj = Project::load(&dir).unwrap();
         let st = Store::open(&proj.db()).unwrap();
-        let t = st.create_topic("2FA ekle", "claude", 30).unwrap();
-        st.post(t, "you", "claude", "login sayfasına 2FA ekle")
+        let t = st.create_topic("Add 2FA", "claude", 30).unwrap();
+        st.post(t, "you", "claude", "Add 2FA to the login page")
             .unwrap();
         st.task_create(t, "claude", "TOTP API", "", Some("codex"))
             .unwrap();
         st.lock_files(t, "agy", &["src/auth/**".into()]).unwrap();
-        st.ask_human(t, "claude", "hangi kütüphane?").unwrap();
+        st.ask_human(t, "claude", "Which library?").unwrap();
         let mut app = App::new(proj, true).unwrap();
         let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
         term.draw(|f| app.draw(f)).unwrap();
@@ -607,19 +765,31 @@ mod tests {
             .collect();
         for want in [
             "Topics",
-            "2FA ekle",
+            "Add 2FA",
             "waiting_human",
-            "hangi kütüphane?",
+            "Which library?",
             "TOTP API",
             "src/auth/**",
             "FULL",
         ] {
-            assert!(text.contains(want), "ekranda yok: {want}");
+            assert!(text.contains(want), "missing from screen: {want}");
         }
         assert!(
             app.bell() == false,
-            "ilk çizimde zil çalmamalı (durum zaten bekliyordu)"
+            "the bell should stay silent on the first draw because the topic was already waiting"
         );
+        // Clicks: second topic row selects it; a toolbar button is hit-testable; the message panel opens the input.
+        let t2 = st.create_topic("second", "claude", 30).unwrap();
+        app.refresh().unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(app.buttons.len() == BUTTONS.len());
+        app.select_at(app.r_topics.x + 2, app.r_topics.y + 1); // first row: newest topic
+        assert_eq!(app.cur().unwrap().id, t2);
+        app.select_at(app.r_topics.x + 2, app.r_topics.y + 2);
+        assert_eq!(app.cur().unwrap().id, t);
+        app.select_at(app.r_msgs.x + 3, app.r_msgs.y + 3);
+        assert!(matches!(app.mode, Mode::Say));
+        app.mode = Mode::Normal;
         st.set_topic_status(t, "budget_exhausted").unwrap();
         app.refresh().unwrap();
         assert!(app.bell());

@@ -1,4 +1,4 @@
-//! Santral: kalıcı durumdan kimin uyanacağını türetir, adaptörü çağırır, sınırları uygular.
+//! The dispatcher uses persistent state to decide which agents to wake, calls their adapters and enforces limits.
 use crate::config::Config;
 use crate::providers::{Permissions, Provider, RunRequest};
 use crate::store::{AGENTS, Store};
@@ -21,9 +21,11 @@ pub struct Dispatcher {
     pub project: PathBuf,
     pub perms: Permissions,
     pub providers: HashMap<String, Arc<dyn Provider>>,
-    /// agent -> MCP adresi
+    /// Agent to MCP URL mapping
     pub mcp_urls: HashMap<String, String>,
     live: Mutex<HashMap<i64, Live>>,
+    /// Serialize ticks, stops, resumes and user messages so stopped topics cannot start new turns.
+    gate: Mutex<()>,
 }
 
 impl Dispatcher {
@@ -47,12 +49,13 @@ impl Dispatcher {
             providers,
             mcp_urls,
             live: Mutex::new(HashMap::new()),
+            gate: Mutex::new(()),
         })
     }
 
     pub async fn run_loop(self: Arc<Self>, shutdown: CancellationToken) {
         crate::providers::reap_orphans(
-            &self.project.join(".crewdeck/runs"),
+            &self.project.join(".crewup/runs"),
             &["claude", "codex", "agy"],
         );
         let _ = self.store.recover();
@@ -78,14 +81,23 @@ impl Dispatcher {
     }
 
     pub fn tick(self: &Arc<Self>) -> Result<()> {
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let agents = self.store.agents()?;
+        // Count live runs before reading `spent`. Since finish charges a turn before removing the run, we can overcount but never undercount.
+        let live_counts: HashMap<i64, i64> = {
+            let mut m = HashMap::new();
+            for l in self.live.lock().unwrap().values() {
+                *m.entry(l.topic).or_insert(0) += 1;
+            }
+            m
+        };
         for t in self
             .store
             .topics()?
             .into_iter()
             .filter(|t| t.status == "open")
         {
-            let inflight = self.running_in(t.id) as i64;
+            let inflight = live_counts.get(&t.id).copied().unwrap_or(0);
             if t.spent + inflight >= t.budget {
                 if inflight == 0 {
                     self.store.set_topic_status(t.id, "budget_exhausted")?;
@@ -94,7 +106,7 @@ impl Dispatcher {
                         "system",
                         "human",
                         &format!(
-                            "Tur bütçesi bitti ({}/{}). Devam için `crew resume {}`.",
+                            "Turn budget exhausted ({}/{}). Run `crew resume {}` to continue.",
                             t.spent, t.budget, t.id
                         ),
                     )?;
@@ -128,22 +140,28 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// Uyanacak kimse yok, topic hâlâ açık: lider bir kez dürtülür; sonra insana sorulur.
+    /// If the topic is still open and no one can wake up, nudge the lead once, then ask the user.
     fn idle(&self, topic: i64, lead: &str, agents: &[crate::store::AgentRow]) -> Result<()> {
         let lead_ok = agents
             .iter()
             .any(|r| r.id == lead && r.status != "degraded");
         if lead_ok && !self.store.idle_nudged(topic)? {
-            self.store.post(topic, "system", lead, "Kimse çalışmıyor ve topic açık. İş bitti ise topic_done çağır; devam gerekiyorsa iş ata; karar kullanıcıdaysa ask_human çağır.")?;
+            self.store.post(topic, "system", lead, "No one is working and the topic is still open. Call topic_done if the work is complete, or assign tasks if more work is needed. If the user needs to decide, call ask_human.")?;
             self.store.set_idle_nudged(topic, true)?;
         } else {
-            self.store.post(
-                topic,
-                "system",
-                "human",
-                "Döngü durdu: uyanacak ajan kalmadı. Yön vermek için mesaj yaz.",
-            )?;
-            self.store.set_topic_status(topic, "waiting_human")?;
+            let wakeable: Vec<&str> = agents
+                .iter()
+                .filter(|r| r.status != "degraded")
+                .map(|r| r.id.as_str())
+                .collect();
+            if self.store.park_if_idle(topic, &wakeable)? {
+                self.store.post(
+                    topic,
+                    "system",
+                    "human",
+                    "The loop stopped because there are no agents left to wake. Send a message to give the team direction.",
+                )?;
+            }
         }
         Ok(())
     }
@@ -156,7 +174,7 @@ impl Dispatcher {
         let run = self
             .store
             .run_start(topic, agent, upto, "", self.store.nudged(agent, topic)?)?;
-        let log = self.project.join(format!(".crewdeck/runs/{run}.log"));
+        let log = self.project.join(format!(".crewup/runs/{run}.log"));
         self.store.set_run_log(run, &log.to_string_lossy())?;
         self.store.mark_nudged(agent, topic, upto)?;
         self.store.set_agent_status(agent, "running")?;
@@ -179,7 +197,7 @@ impl Dispatcher {
         );
         tokio::spawn(async move {
             let prompt = format!(
-                "crewdeck: \"{title}\" başlığında (topic {topic}) senin için {n} yeni mesaj var. topic_read ile oku, gerekeni yap, sonucu post ile yaz ve dur."
+                "crewup: You have {n} new messages in \"{title}\" (topic {topic}). Read them with topic_read, do what is needed, post the result and stop."
             );
             let req = RunRequest {
                 project: me.project.clone(),
@@ -213,7 +231,7 @@ impl Dispatcher {
             Ok(o) => (o.success, o.exit, o.note, o.session),
             Err(e) => (false, -1, Some(format!("{e:#}")), None),
         };
-        // Kullanıcı durdurduysa bu bir hata değildir: ajan cezalandırılmaz.
+        // A user cancellation does not count as an agent failure.
         if note.as_deref() == Some(crate::providers::CANCELLED) {
             self.store.rewind_run(run)?;
             self.store.set_agent_status(agent, "idle")?;
@@ -223,22 +241,24 @@ impl Dispatcher {
         if let Some(s) = session {
             self.store.set_session(topic, agent, &s)?;
         }
-        self.store.run_end(run, exit)?;
-        let t = self.store.spend_turn(topic)?;
-        let posted = self.store.posted_since(topic, agent, msg_before)?;
-        let (failures, nomsg) = self.store.record_outcome(agent, !ok, posted)?;
+        let Some((t, failures, nomsg, posted)) = self
+            .store
+            .finish_run(run, topic, agent, exit, !ok, msg_before)?
+        else {
+            return Ok(());
+        };
         let alive = t.status == "open";
         if !ok {
-            let why = note.unwrap_or_else(|| "bilinmeyen hata".into());
+            let why = note.unwrap_or_else(|| "unknown error".into());
             self.store.post(
                 topic,
                 "system",
                 "human",
-                &format!("{agent} çalıştırması başarısız: {why}"),
+                &format!("{agent} run failed: {why}"),
             )?;
             if failures >= 2 {
                 self.store.set_agent_status(agent, "degraded")?;
-                self.store.post(topic, "system", "human", &format!("{agent} art arda {failures} kez başarısız oldu; 'degraded' durumda, dürtülmeyecek."))?;
+                self.store.post(topic, "system", "human", &format!("{agent} failed {failures} times in a row. Its status is now 'degraded' and it will no longer be nudged."))?;
                 return Ok(());
             }
         } else if let Some(n) = note.filter(|_| ok) {
@@ -249,7 +269,7 @@ impl Dispatcher {
                     topic,
                     "system",
                     "human",
-                    &format!("{agent} mesaj yazmadan bitti."),
+                    &format!("{agent} finished without posting a message."),
                 )?;
                 if nomsg >= 2 {
                     self.store.set_topic_status(topic, "waiting_human")?;
@@ -260,7 +280,7 @@ impl Dispatcher {
                 topic,
                 "system",
                 "human",
-                &format!("{agent} mesaj yazmadan bitti."),
+                &format!("{agent} finished without posting a message."),
             )?;
             if nomsg >= 2 {
                 self.store.set_topic_status(topic, "waiting_human")?;
@@ -270,8 +290,9 @@ impl Dispatcher {
         Ok(())
     }
 
-    // ---- kullanıcı eylemleri ----
+    // ---- user actions ----
     pub fn stop_topic(&self, topic: i64) -> Result<()> {
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         self.store.set_topic_status(topic, "stopped")?;
         for l in self
             .live
@@ -285,6 +306,7 @@ impl Dispatcher {
         self.store.release_locks_of(topic)
     }
     pub fn stop_all(&self) {
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         for l in self.live.lock().unwrap().values() {
             l.cancel.cancel();
         }
@@ -295,6 +317,7 @@ impl Dispatcher {
         }
     }
     pub fn resume_topic(&self, topic: i64, budget: Option<i64>) -> Result<()> {
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         self.store
             .add_budget(topic, budget.unwrap_or(self.cfg.budget))?;
         for a in AGENTS {
@@ -303,8 +326,9 @@ impl Dispatcher {
         self.store.set_idle_nudged(topic, false)?;
         self.store.set_topic_status(topic, "open")
     }
-    /// Kullanıcı yazınca bekleyen/bitmiş topic canlanır; durdurulmuş ya da bütçesi bitmiş olan `resume` ister.
+    /// A user message reopens waiting or completed topics. Stopped topics and those out of turns require `resume`.
     pub fn user_say(&self, topic: i64, to: &str, body: &str) -> Result<i64> {
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let id = self.store.post(topic, "you", to, body)?;
         if let Some(t) = self.store.topic(topic)? {
             if t.status == "waiting_human" || t.status == "done" {
@@ -331,7 +355,7 @@ mod tests {
 
     type Act = Arc<dyn Fn(&Store, i64, usize) -> bool + Send + Sync>;
 
-    /// Sahte ajan: prompt'tan topic'i okur, `act(store, topic, çağrı sayısı)` ile davranır; true dönerse "başarılı".
+    /// The fake agent reads the topic ID from the prompt and succeeds if `act(store, topic, call_count)` returns true.
     fn fake(id: &'static str, st: Arc<Store>, delay_ms: u64, act: Act) -> Arc<dyn Provider> {
         let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         Arc::new(Fake {
@@ -351,7 +375,7 @@ mod tests {
                 RunOutcome {
                     success: ok,
                     exit: if ok { 0 } else { 1 },
-                    note: (!ok).then(|| "hata".into()),
+                    note: (!ok).then(|| "error".into()),
                     ..Default::default()
                 }
             }),
@@ -383,7 +407,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("zaman aşımı: koşul gerçekleşmedi");
+        panic!("timed out waiting for the condition");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -397,9 +421,9 @@ mod tests {
                         20,
                         Arc::new(|s, t, k| {
                             if k == 0 {
-                                s.post(t, "claude", "codex", "şunu yap").unwrap();
+                                s.post(t, "claude", "codex", "do this").unwrap();
                             } else {
-                                s.topic_done(t, "claude", "tamam").unwrap();
+                                s.topic_done(t, "claude", "all done").unwrap();
                             }
                             true
                         }),
@@ -409,7 +433,7 @@ mod tests {
                         st,
                         20,
                         Arc::new(|s, t, _| {
-                            s.post(t, "codex", "claude", "yaptım").unwrap();
+                            s.post(t, "codex", "claude", "done").unwrap();
                             true
                         }),
                     ),
@@ -417,7 +441,7 @@ mod tests {
             },
             Config::default(),
         );
-        let t = d.ask("bir iş", None, None).unwrap();
+        let t = d.ask("a task", None, None).unwrap();
         until(|| st.topic(t).unwrap().unwrap().status == "done").await;
         assert_eq!(st.topic(t).unwrap().unwrap().spent, 3); // claude, codex, claude
         ct.cancel();
@@ -450,10 +474,14 @@ mod tests {
             },
             Config::default(),
         );
-        let t = d.ask("sonsuz", None, Some(4)).unwrap();
+        let t = d.ask("endless loop", None, Some(4)).unwrap();
         until(|| st.topic(t).unwrap().unwrap().status == "budget_exhausted").await;
         tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(st.topic(t).unwrap().unwrap().spent, 4, "bütçe aşılmamalı");
+        assert_eq!(
+            st.topic(t).unwrap().unwrap().spent,
+            4,
+            "must stay within the turn budget"
+        );
         d.resume_topic(t, Some(2)).unwrap();
         until(|| st.topic(t).unwrap().unwrap().spent == 6).await;
         ct.cancel();
@@ -483,12 +511,12 @@ mod tests {
                 .any(|a| a.id == "claude" && a.status == "degraded")
         })
         .await;
-        d.store.post(t, "you", "claude", "tekrar").unwrap();
+        d.store.post(t, "you", "claude", "try again").unwrap();
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(
             st.topic(t).unwrap().unwrap().spent,
             2,
-            "degraded ajan dürtülmemeli"
+            "a degraded agent must not be nudged"
         );
         ct.cancel();
     }
@@ -500,7 +528,7 @@ mod tests {
             Config::default(),
         );
         let t = d.ask("x", None, None).unwrap();
-        // 1. tur sessiz; lider boşta dürtülür, 2. tur da sessiz -> waiting_human
+        // The lead gets an idle nudge after one silent turn. A second silent turn triggers waiting_human.
         until(|| st.topic(t).unwrap().unwrap().status == "waiting_human").await;
         ct.cancel();
     }
@@ -515,7 +543,7 @@ mod tests {
                     5,
                     Arc::new(|s, t, k| {
                         if k == 0 {
-                            s.ask_human(t, "claude", "hangisi?").unwrap();
+                            s.ask_human(t, "claude", "which one?").unwrap();
                         } else {
                             s.topic_done(t, "claude", "ok").unwrap();
                         }
@@ -531,9 +559,9 @@ mod tests {
         assert_eq!(
             st.topic(t).unwrap().unwrap().spent,
             1,
-            "waiting_human iken ajan uyanmamalı"
+            "agents must not wake while the topic is waiting_human"
         );
-        d.user_say(t, "claude", "ikincisi").unwrap();
+        d.user_say(t, "claude", "the second one").unwrap();
         until(|| st.topic(t).unwrap().unwrap().status == "done").await;
         ct.cancel();
     }
@@ -585,7 +613,7 @@ mod tests {
         assert_eq!(
             peak.load(std::sync::atomic::Ordering::SeqCst),
             1,
-            "ajan başına tek çalıştırma"
+            "only one run at a time per agent"
         );
         ct.cancel();
     }
@@ -599,7 +627,7 @@ mod tests {
                     st,
                     5,
                     Arc::new(|s, t, _| {
-                        s.post(t, "claude", "human", "durum").unwrap();
+                        s.post(t, "claude", "human", "status").unwrap();
                         true
                     }),
                 )]
@@ -610,7 +638,7 @@ mod tests {
         until(|| st.topic(t).unwrap().unwrap().status == "waiting_human").await;
         assert!(
             st.topic(t).unwrap().unwrap().spent <= 2,
-            "dürtme tek sefer olmalı"
+            "the lead should be nudged only once"
         );
         ct.cancel();
     }
@@ -619,10 +647,10 @@ mod tests {
     async fn crash_recovery_closes_orphans_and_resumes_from_state() {
         let st = Arc::new(Store::memory());
         let t = st.create_topic("x", "claude", 30).unwrap();
-        st.post(t, "you", "claude", "merhaba").unwrap();
+        st.post(t, "you", "claude", "hello").unwrap();
         st.run_start(t, "claude", 1, "", 0).unwrap();
         st.set_agent_status("claude", "running").unwrap();
-        // "yeniden açılış": yeni santral aynı DB ile açılır
+        // Simulate a restart by opening a new dispatcher on the same database.
         let d = Dispatcher::new(
             st.clone(),
             Config::default(),
