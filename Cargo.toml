@@ -2,7 +2,7 @@
 name = "crewup"
 version = "0.1.0"
 edition = "2024"
-description = "Claude Code, Codex ve Antigravity için yerel ekip ortamı"
+description = "Local crew environment for Claude Code, Codex and Antigravity"
 repository = "https://github.com/emirhannaneli/crewup"
 
 [dependencies]

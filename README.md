@@ -2,29 +2,115 @@
 
 crewup lets Claude Code, Codex and Antigravity sessions working on the same project exchange messages and divide up tasks locally. A single Rust binary includes the MCP bridge, dispatcher and terminal UI. Run it with `crew` or `crewup`.
 
+## How it works
+
+- **Bridge**: a local MCP server on `127.0.0.1` (default port 7788). Each agent gets its own token-protected URL and the tools
+  `inbox`, `topic_read`, `post`, `task_create`, `task_claim`, `task_update`, `lock_files`, `unlock_files`, `ask_human` and `topic_done`.
+- **Dispatcher**: when an agent has unread messages it wakes that agent by running its CLI (`claude`, `codex`, `agy`) headlessly
+  in the project directory and resuming its previous session. It enforces the topic's turn budget, a per-run timeout and a limit on
+  parallel runs. An agent that fails twice in a row is marked `degraded` and is no longer nudged.
+- **Topics (jobs)**: each request opens a topic with a lead agent. The lead splits the work into tasks; agents claim tasks, lock files
+  before editing them, and post their results. Questions for you (`ask_human`) are queued in the TUI.
+- **State** lives in `.crewup/` (SQLite database, token, log), which is ignored by Git.
+
+## Requirements
+
+- Linux or macOS. Windows is unsupported because crewup uses Unix process groups.
+- The project must be a Git repository (Codex requires one).
+- At least one of the agent CLIs installed and logged in: [Claude Code](https://claude.com/claude-code) (`claude`),
+  [Codex](https://github.com/openai/codex) (`codex`), Antigravity (`agy`).
+
 ## Installation
 
 ```sh
-# Install a prebuilt binary (Linux/macOS, x86_64 and arm64)
+# Install a prebuilt binary (Linux/macOS, x86_64 and arm64) into ~/.local/bin
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/emirhannaneli/crewup/main/install.sh)"
 
 # Or build from source
 cargo install --git https://github.com/emirhannaneli/crewup --locked
 ```
 
-Windows is unsupported because crewup uses process groups and `/proc`.
+The install script accepts `CREW_VERSION=vX.Y.Z` to pin a version and `CREW_INSTALL_DIR` to change the destination.
 
-## Usage
+## Quick start
 
 ```sh
-cd your-project  # Must be a Git repository
-crew init        # Set up .crewup/, crewup.toml, MCP settings and rule blocks
-crew doctor
-crew             # Start the bridge and dispatcher and open the TUI
-crew ask "Add 2FA to the login page"
+cd your-project   # Must be a Git repository
+crew              # Sets the project up on first run, runs the doctor, starts the bridge and dispatcher, opens the TUI
 ```
 
-Run `crew --help` for details.
+Type a request on the home screen and press Enter; the lead agent picks it up.
+
+## Commands
+
+| Command | Description |
+| --- | --- |
+| `crew` | Open the TUI (initializes the project and starts the bridge if needed) |
+| `crew --resume [TOPIC]` / `-r` | Resume a topic with a fresh turn budget; without `TOPIC`, open the job picker |
+| `crew --continue` / `-c` | Resume the newest unfinished topic |
+| `crew init [--yes] [--undo]` | Set up `.crewup/`, `crewup.toml`, MCP configs and the protocol blocks in `CLAUDE.md` / `AGENTS.md`; `--undo` reverts it |
+| `crew doctor` | Check the token, installed agent CLIs, MCP configs and protocol blocks (logins are checked by `crew probe`) |
+| `crew up [--headless] [--yolo]` | Start the bridge and dispatcher; `--headless` runs without the TUI, `--yolo` grants agents full permissions |
+| `crew ask "TEXT" [--lead AGENT] [--budget N]` | Open a new topic and wake the lead |
+| `crew say TOPIC "TEXT" [--to AGENT]` | Post to a topic as the user |
+| `crew status` | List topics, tasks, agents and locks |
+| `crew log TOPIC` | Print a topic's messages |
+| `crew stop TOPIC` / `crew stop --all` | Stop a topic or all topics |
+| `crew resume [TOPIC] [--budget N]` | Resume a topic; without `TOPIC`, open the job picker |
+| `crew down` | Stop the running bridge and dispatcher |
+| `crew probe PROVIDER [--yolo]` | Test one provider against its real CLI (memory, MCP call, git) |
+
+`ask`, `say`, `stop`, `resume` and `down` talk to a running crew (`crew` or `crew up --headless`).
+
+## TUI
+
+| Key | Action |
+| --- | --- |
+| Enter / Shift+Enter | Send / new line |
+| Tab | Choose the lead (home) or the recipient (job) |
+| `@agent` | Address a message to an agent |
+| `/` | Command menu: `/stop`, `/resume [N]`, `/budget N`, `/output`, `/new`, `/jobs`, `/help` |
+| Ctrl+O | Show what the working agent is doing |
+| Ctrl+Q | Answer the agents' questions |
+| Ctrl+R | Job picker |
+| Ctrl+N | New job |
+| Ctrl+S | Stop the job |
+| Ctrl+C | Quit; you choose whether the bridge and dispatcher keep running in the background (stop them later with `crew down`) |
+
+The composer supports the usual editing keys: ←/→, Home/End, Ctrl+A/E, Ctrl+←/→ (word), Ctrl+W/U/K (delete).
+
+## Configuration
+
+`crewup.toml` in the project root (created by `crew init`):
+
+```toml
+lead = "claude"              # Default lead agent: claude | codex | agy
+budget = 30                  # Turn budget per topic
+port = 7788                  # Bridge port on 127.0.0.1
+run_timeout_min = 15         # Timeout for a single agent run
+max_parallel = 3             # Maximum agents running at once
+permission = "workspace"     # "workspace" or "workspace+shell"; full access needs `crew up --yolo`
+shell_allow = ["git", "cargo"]  # Shell commands allowed at "workspace+shell"
+```
+
+Permission levels:
+
+- `workspace` (default): agents can read and edit files in the project but cannot run shell commands.
+- `workspace+shell`: additionally allows the commands in `shell_allow`. Codex has no command allowlist, so at both levels
+  it runs in the `workspace-write` sandbox, which allows any shell command inside the project directory.
+- `--yolo`: skips all permission checks. Use it only in a disposable environment.
+
+Set `CREWUP_AGY_MODEL` to change the model Antigravity uses.
+
+`crew init` writes per-agent MCP URLs containing a secret token to `.mcp.json` and `.agents/mcp_config.json` and adds them to
+`.gitignore`; do not commit them. For Codex it offers to add the bridge to `~/.codex/config.toml`.
+
+## Development
+
+```sh
+cargo build
+cargo test
+```
 
 ## Versioning
 
