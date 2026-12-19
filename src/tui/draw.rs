@@ -153,6 +153,33 @@ fn hard_wrap(spans: Vec<Span<'static>>, w: usize) -> Vec<Vec<Span<'static>>> {
     }
     rows
 }
+/// Mark the cursor at byte `at` of the spans' text: the character under it is drawn inverted, or
+/// a block is appended when the cursor sits at the end.
+fn with_cursor(spans: Vec<Span<'static>>, at: usize) -> Vec<Span<'static>> {
+    let mut out = vec![];
+    let mut off = 0;
+    let mut placed = false;
+    for s in spans {
+        let len = s.content.len();
+        if !placed && at < off + len {
+            let i = at - off;
+            let c = s.content[i..].chars().next().unwrap_or(' ');
+            let j = i + c.len_utf8();
+            out.push(Span::styled(s.content[..i].to_string(), s.style));
+            out.push(Span::styled(c.to_string(), Style::new().bg(KEY_FG).fg(BG)));
+            out.push(Span::styled(s.content[j..].to_string(), s.style));
+            placed = true;
+        } else {
+            out.push(s);
+        }
+        off += len;
+    }
+    if !placed {
+        out.push(Span::styled("█", Style::new().fg(KEY_FG)));
+    }
+    out.retain(|s| !s.content.is_empty());
+    out
+}
 /// A spinner frame that advances with the clock (the TUI redraws every 150 ms).
 fn spinner() -> &'static str {
     const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
@@ -366,27 +393,32 @@ impl App {
     }
 
     /// Composer text with a prompt and a cursor, wrapped to a box `width` columns wide (borders
-    /// and padding included). A leading `@agent` keeps the agent's colour. Only the last `rows`
-    /// lines are returned, so the cursor stays in view.
+    /// and padding included). A leading `@agent` keeps the agent's colour. At most `rows` lines
+    /// are returned, chosen so the cursor row stays in view.
     pub(super) fn composer_lines(&self, width: u16, rows: usize) -> Vec<Line<'static>> {
         // Borders (2), padding (4) and the "> " prompt (2).
         let w = (width as usize).saturating_sub(8).max(1);
+        let cursor = self.cursor();
         let mut out = vec![];
-        let parts: Vec<&str> = self.text.split('\n').collect();
-        for (i, p) in parts.iter().enumerate() {
+        let mut cursor_row = 0;
+        let mut off = 0;
+        for (i, p) in self.text.split('\n').enumerate() {
             let mut segs: Vec<Span<'static>> = vec![];
             let (mention, rest) = match p.strip_prefix('@').and_then(|r| r.split_once(' ')) {
                 Some((a, rest)) if AGENTS.contains(&a) => (Some(a), rest),
-                _ => (None, *p),
+                _ => (None, p),
             };
             if let Some(a) = mention {
                 segs.push(sp(format!("@{a}"), agent_color(a)));
                 segs.push(sp(" ", FG));
             }
             segs.push(sp(rest.to_string(), FG));
-            if i + 1 == parts.len() {
-                segs.push(Span::styled("█", Style::new().fg(KEY_FG)));
+            if (off..=off + p.len()).contains(&cursor) {
+                let at = cursor - off;
+                segs = with_cursor(segs, at);
+                cursor_row = out.len() + cols(&p[..at]) / w;
             }
+            off += p.len() + 1;
             for (j, row) in hard_wrap(segs, w).into_iter().enumerate() {
                 let lead = if i == 0 && j == 0 { "> " } else { "  " };
                 let mut l = vec![dim(lead)];
@@ -394,8 +426,8 @@ impl App {
                 out.push(Line::from(l));
             }
         }
-        let skip = out.len().saturating_sub(rows);
-        out.split_off(skip)
+        let skip = (cursor_row + 1).saturating_sub(rows);
+        out.into_iter().skip(skip).take(rows).collect()
     }
 
     /// The `/` command menu, drawn over the screen next to the composer: above it when there is
@@ -734,7 +766,7 @@ impl App {
                 .sep()
                 .chip("@", "agent", key(KeyCode::Char('@')))
                 .sep()
-                .chip("/", "stop, live, budget", key(KeyCode::Char('/')))
+                .chip("/", "commands", key(KeyCode::Char('/')))
                 .sep()
                 .chip("Ctrl+N", "new job", ctrl('n'))
                 .sep()
@@ -749,7 +781,7 @@ impl App {
             ];
             if !qs.is_empty() {
                 title.push(bold(
-                    format!("· {} question(s) waiting, Ctrl+A to answer ", qs.len()),
+                    format!("· {} question(s) waiting, Ctrl+Q to answer ", qs.len()),
                     RED,
                 ));
             }
@@ -768,32 +800,45 @@ impl App {
         // The question box carries its own hints, so the footer stays quiet there.
         let mut bar = Bar::new();
         if !questioning {
-            bar.chip("Esc", "home", key(KeyCode::Esc))
-                .sep()
-                .chip("Ctrl+S", "stop", ctrl('s'))
-                .sep()
-                .chip("PgUp/PgDn", "scroll", key(KeyCode::PageUp));
+            bar.chip(
+                "Esc",
+                if self.output { "chat" } else { "home" },
+                key(KeyCode::Esc),
+            )
+            .sep()
+            .chip(
+                "Ctrl+O",
+                if self.output { "chat" } else { "agent output" },
+                ctrl('o'),
+            )
+            .sep()
+            .chip("Ctrl+S", "stop", ctrl('s'))
+            .sep()
+            .chip("PgUp/PgDn", "scroll", key(KeyCode::PageUp));
         }
         self.footer(f, foot, bar);
     }
 
     fn draw_messages(&mut self, f: &mut Frame, r: Rect) {
-        let live = self.live_tail(if self.live { r.height as usize } else { 1 });
-        let live_h = if live.is_some() { 2 } else { 0 };
+        // Keep a few hundred lines so the output view can scroll back.
+        let live = self.live_tail(if self.output { 500 } else { 1 });
+        let live_h = if live.is_some() && !self.output { 2 } else { 0 };
         let area_h = r.height.saturating_sub(live_h);
         let ma = Rect::new(r.x, r.y, r.width, area_h);
         let mut lines: Vec<Line<'static>> = vec![];
-        if self.live {
+        if self.output {
             if let Some((a, tail)) = &live {
                 lines.push(Line::from(vec![
                     sp(a.clone(), agent_color(a)),
-                    dim(" live output"),
+                    dim(" output · Ctrl+O or Esc back to chat"),
                 ]));
                 for l in tail {
                     lines.push(Line::from(dim(fit(l, r.width as usize))));
                 }
             } else {
-                lines.push(Line::from(dim("no agent is running")));
+                lines.push(Line::from(dim(
+                    "No agent is working right now. Ctrl+O or Esc back to chat",
+                )));
             }
         } else {
             for m in &self.msgs {
@@ -810,7 +855,7 @@ impl App {
         let start = end.saturating_sub(h);
         let shown: Vec<Line> = lines[start..end].to_vec();
         f.render_widget(Paragraph::new(shown), ma);
-        if live_h > 0 && !self.live {
+        if live_h > 0 {
             let y = r.bottom() - 2;
             f.render_widget(
                 Paragraph::new(Line::from(sp("┄".repeat(r.width as usize), DASH))),
@@ -818,22 +863,21 @@ impl App {
             );
             if let Some((a, tail)) = live {
                 let last = tail.last().cloned().unwrap_or_default();
-                let last = if last.is_empty() {
-                    "working…".into()
-                } else {
-                    last
-                };
+                const HINT: &str = "   Ctrl+O  show output";
+                let room = (r.width as usize).saturating_sub(a.len() + 3 + HINT.len());
+                let row = Rect::new(r.x, y + 1, r.width, 1);
                 f.render_widget(
                     Paragraph::new(Line::from(vec![
                         sp(a.clone(), agent_color(&a)),
-                        dim(" live · "),
-                        dim(fit(&last, (r.width as usize).saturating_sub(a.len() + 18))),
+                        dim(" › "),
+                        dim(fit(&last, room)),
                         dim("  "),
-                        Span::styled(" /live ", Style::new().bg(RULE).fg(KEY_FG)),
-                        dim(" to expand"),
+                        Span::styled(" Ctrl+O ", Style::new().bg(RULE).fg(KEY_FG)),
+                        dim(" show output"),
                     ])),
-                    Rect::new(r.x, y + 1, r.width, 1),
+                    row,
                 );
+                self.hits.push((row, ctrl('o')));
             }
         }
     }
@@ -990,7 +1034,10 @@ impl App {
         }
         let typing = self.q_pick >= typing_row;
         if typing && !self.text.is_empty() {
-            lines.push(self.option_line(true, &format!("{}. {}█", typing_row + 1, self.text)));
+            // The selected row is one styled span, so a thin bar marks a cursor inside the text.
+            let (a, b) = self.text.split_at(self.cursor());
+            let mark = if b.is_empty() { "█" } else { "▏" };
+            lines.push(self.option_line(true, &format!("{}. {a}{mark}{b}", typing_row + 1)));
         } else {
             lines.push(self.option_line(
                 typing,

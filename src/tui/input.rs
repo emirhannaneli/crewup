@@ -3,7 +3,7 @@ use super::*;
 use crossterm::event::KeyEventKind;
 
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
-const HELP: &str = "Enter send · Tab lead/to · @agent · / commands (/stop /live /resume /budget N /new /jobs) · Ctrl+R jobs · Ctrl+N new job · Ctrl+S stop · Ctrl+C quit";
+const HELP: &str = "Enter send · Shift+Enter newline · ←→ Home End Ctrl+A/E move · Ctrl+←→ word · Ctrl+W/U/K delete · Tab lead/to · @agent · / commands · Ctrl+O agent output · Ctrl+Q questions · Ctrl+R jobs · Ctrl+N new job · Ctrl+S stop · Ctrl+C quit";
 
 impl App {
     /// Topics listed on the home screen, in drawing order.
@@ -34,24 +34,31 @@ impl App {
         code: KeyCode,
         m: KeyModifiers,
     ) -> Result<Option<bool>> {
+        if m.contains(CTRL) && code == KeyCode::Char('c') {
+            self.flash.clear();
+            return if in_process {
+                ask_keep(term)
+            } else {
+                Ok(Some(false))
+            };
+        }
+        self.press_key(code, m).await;
+        Ok(None)
+    }
+
+    /// Every key but Ctrl+C, which needs the terminal.
+    pub(super) async fn press_key(&mut self, code: KeyCode, m: KeyModifiers) {
         self.flash.clear();
         if m.contains(CTRL) {
             match code {
-                KeyCode::Char('c') => {
-                    return if in_process {
-                        ask_keep(term)
-                    } else {
-                        Ok(Some(false))
-                    };
-                }
                 KeyCode::Char('n') => {
                     self.view = View::Home;
-                    self.text.clear();
-                    return Ok(None);
+                    self.clear_text();
+                    return;
                 }
                 KeyCode::Char('r') => {
                     self.open_picker();
-                    return Ok(None);
+                    return;
                 }
                 KeyCode::Char('s') => {
                     let id = match self.view {
@@ -62,17 +69,21 @@ impl App {
                     if let Some(id) = id {
                         self.admin("stop", json!({"topic": id})).await;
                     }
-                    return Ok(None);
+                    return;
                 }
-                KeyCode::Char('a') => {
+                KeyCode::Char('o') => {
+                    if matches!(self.view, View::Job(_)) {
+                        self.output = !self.output;
+                        self.scroll = 0;
+                    }
+                    return;
+                }
+                KeyCode::Char('q') => {
                     self.q_hidden = false;
-                    return Ok(None);
+                    return;
                 }
-                KeyCode::Char('j') => {
-                    self.text.push('\n');
-                    return Ok(None);
-                }
-                _ => return Ok(None),
+                // Other Ctrl keys (Ctrl+A/E/W/U/K/J, Ctrl+arrows) edit the composer.
+                _ => {}
             }
         }
         match self.view {
@@ -80,7 +91,6 @@ impl App {
             View::Job(id) => self.key_job(id, code, m).await,
             View::Picker => self.key_picker(code, m).await,
         }
-        Ok(None)
     }
 
     fn open_picker(&mut self) {
@@ -103,17 +113,17 @@ impl App {
         match code {
             KeyCode::Up => self.cmd_sel = sel.saturating_sub(1),
             KeyCode::Down => self.cmd_sel = (sel + 1).min(menu.len() - 1),
-            KeyCode::Tab => self.text = format!("/{} ", menu[sel].name),
+            KeyCode::Tab => self.set_text(format!("/{} ", menu[sel].name)),
             KeyCode::Enter if !m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
                 let c = menu[sel];
                 // A required argument has to be typed first; anything else runs now.
                 if c.arg.is_empty() || c.arg.starts_with('[') {
                     self.run_command(c.name).await;
                 } else {
-                    self.text = format!("/{} ", c.name);
+                    self.set_text(format!("/{} ", c.name));
                 }
             }
-            KeyCode::Esc => self.text.clear(),
+            KeyCode::Esc => self.clear_text(),
             _ => return false,
         }
         true
@@ -121,7 +131,7 @@ impl App {
 
     /// Run a slash command (without the leading `/`).
     async fn run_command(&mut self, cmd: &str) {
-        self.text.clear();
+        self.clear_text();
         self.cmd_sel = 0;
         let (name, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
         let job = match self.view {
@@ -135,7 +145,10 @@ impl App {
             ("stop", Some(id)) => {
                 self.admin("stop", json!({"topic": id})).await;
             }
-            ("live", Some(_)) => self.live = !self.live,
+            ("output", Some(_)) => {
+                self.output = !self.output;
+                self.scroll = 0;
+            }
             ("resume" | "budget", Some(id)) => {
                 let n = arg.trim().parse::<i64>().ok();
                 self.admin("resume", json!({"topic": id, "budget": n}))
@@ -155,23 +168,15 @@ impl App {
     }
 
     /// Edit the composer text. Returns true when the key was consumed.
+    /// Arrows, Home/End and the readline keys move the cursor; see `editor::apply`.
     pub(super) fn edit(&mut self, code: KeyCode, m: KeyModifiers) -> bool {
+        let cur = self.cursor();
+        let Some(cur) = editor::apply(&mut self.text, cur, code, m) else {
+            return false;
+        };
+        self.tail = self.text.len() - cur;
         self.cmd_sel = 0;
-        match code {
-            KeyCode::Char(c) if !m.contains(CTRL) && !m.contains(KeyModifiers::ALT) => {
-                self.text.push(c);
-                true
-            }
-            KeyCode::Backspace => {
-                self.text.pop();
-                true
-            }
-            KeyCode::Enter if m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
-                self.text.push('\n');
-                true
-            }
-            _ => false,
-        }
+        true
     }
 
     async fn key_home(&mut self, code: KeyCode, m: KeyModifiers) {
@@ -190,7 +195,7 @@ impl App {
             }
             KeyCode::Esc => {
                 self.home_sel = None;
-                self.text.clear();
+                self.clear_text();
             }
             KeyCode::Char('?') if self.text.is_empty() => self.flash = HELP.into(),
             KeyCode::Enter if !m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
@@ -205,7 +210,7 @@ impl App {
                         "budget": BUDGETS[self.budget],
                     });
                     if let Some(v) = self.admin("ask", body).await {
-                        self.text.clear();
+                        self.clear_text();
                         if let Some(id) = v["topic"].as_i64() {
                             self.open(id);
                         }
@@ -226,6 +231,10 @@ impl App {
         if self.key_menu(code, m).await {
             return;
         }
+        // Up/Down move between the lines of a multi-line message before they scroll.
+        if matches!(code, KeyCode::Up | KeyCode::Down) && self.edit(code, m) {
+            return;
+        }
         match code {
             KeyCode::Up => self.scroll += 1,
             KeyCode::Down => self.scroll = self.scroll.saturating_sub(1),
@@ -233,10 +242,12 @@ impl App {
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
             KeyCode::Tab => self.to = (self.to + 1) % (AGENTS.len() + 1),
             KeyCode::Esc => {
-                if self.text.is_empty() {
-                    self.view = View::Home;
+                if !self.text.is_empty() {
+                    self.clear_text();
+                } else if self.output {
+                    self.output = false;
                 } else {
-                    self.text.clear();
+                    self.view = View::Home;
                 }
             }
             KeyCode::Char('?') if self.text.is_empty() => self.flash = HELP.into(),
@@ -275,7 +286,7 @@ impl App {
             .await
             .is_some()
         {
-            self.text.clear();
+            self.clear_text();
             self.scroll = 0;
         }
     }
@@ -284,6 +295,14 @@ impl App {
         let tab = self.q_tab.min(qs.len() - 1);
         let (_, opts) = Self::split_options(&qs[tab].body);
         let typing_row = opts.len();
+        // While typing an answer, the arrows and Home/End edit it; Left/Right switch questions
+        // only when the answer is empty.
+        let typing = self.q_pick >= typing_row;
+        let arrows = matches!(code, KeyCode::Up | KeyCode::Down);
+        let sideways = matches!(code, KeyCode::Left | KeyCode::Right);
+        if typing && (arrows || !self.text.is_empty() || !sideways) && self.edit(code, m) {
+            return;
+        }
         match code {
             KeyCode::Up => self.q_pick = self.q_pick.saturating_sub(1),
             KeyCode::Down => self.q_pick = (self.q_pick + 1).min(typing_row),
@@ -291,7 +310,7 @@ impl App {
             KeyCode::Right => self.switch_tab((tab + 1).min(qs.len() - 1)),
             KeyCode::Esc => {
                 if self.q_pick >= typing_row && !self.text.is_empty() {
-                    self.text.clear();
+                    self.clear_text();
                 } else {
                     self.q_hidden = true;
                 }
@@ -307,7 +326,7 @@ impl App {
                 }
                 let body = json!({"topic": id, "to": qs[tab].agent, "body": answer});
                 if self.admin("say", body).await.is_some() {
-                    self.text.clear();
+                    self.clear_text();
                     self.q_pick = 0;
                     self.q_tab = tab.saturating_sub(1);
                 }
@@ -328,7 +347,7 @@ impl App {
     fn switch_tab(&mut self, i: usize) {
         self.q_tab = i;
         self.q_pick = 0;
-        self.text.clear();
+        self.clear_text();
     }
 
     async fn key_picker(&mut self, code: KeyCode, m: KeyModifiers) {

@@ -21,6 +21,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 mod draw;
+mod editor;
 mod input;
 mod markdown;
 #[cfg(test)]
@@ -58,7 +59,11 @@ const JOB_COMMANDS: &[Command] = &[
     cmd("stop", "", "stop this job"),
     cmd("resume", "[N]", "resume, optionally with N more turns"),
     cmd("budget", "N", "resume with N more turns"),
-    cmd("live", "", "toggle the live agent log"),
+    cmd(
+        "output",
+        "",
+        "show what the working agent is doing (Ctrl+O)",
+    ),
     cmd("new", "", "go home to start a new job"),
     cmd("jobs", "", "open the job picker"),
     cmd("help", "", "show keys and commands"),
@@ -109,6 +114,8 @@ struct App {
     back: View,
     /// Composer text for new jobs and messages; the answer text while typing a question answer.
     text: String,
+    /// Composer cursor, in bytes from the end of `text`, so replacing the text leaves it at the end.
+    tail: usize,
     lead: usize,
     budget: usize,
     /// Message recipient in a job: 0 = all, then the agents.
@@ -122,7 +129,8 @@ struct App {
     /// Selected row of the `/` command menu.
     cmd_sel: usize,
     scroll: usize,
-    live: bool,
+    /// The job screen shows the working agent's output instead of the chat.
+    output: bool,
     topics: Vec<Topic>,
     times: HashMap<i64, (i64, i64)>,
     working: HashMap<i64, Vec<String>>,
@@ -152,6 +160,7 @@ impl App {
             view: View::Home,
             back: View::Home,
             text: String::new(),
+            tail: 0,
             lead,
             budget,
             to: 0,
@@ -163,7 +172,7 @@ impl App {
             q_hidden: false,
             cmd_sel: 0,
             scroll: 0,
-            live: false,
+            output: false,
             topics: vec![],
             times: HashMap::new(),
             working: HashMap::new(),
@@ -190,10 +199,10 @@ impl App {
     }
     fn open(&mut self, id: i64) {
         self.view = View::Job(id);
-        self.text.clear();
+        self.clear_text();
         self.to = 0;
         self.scroll = 0;
-        self.live = false;
+        self.output = false;
         self.q_tab = 0;
         self.q_pick = 0;
         self.q_hidden = false;
@@ -206,6 +215,21 @@ impl App {
     }
     fn topic(&self, id: i64) -> Option<&Topic> {
         self.topics.iter().find(|t| t.id == id)
+    }
+    /// Composer cursor as a byte offset into `text`.
+    fn cursor(&self) -> usize {
+        let mut i = self.text.len().saturating_sub(self.tail);
+        while !self.text.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+    fn set_text(&mut self, s: String) {
+        self.text = s;
+        self.tail = 0;
+    }
+    fn clear_text(&mut self) {
+        self.set_text(String::new());
     }
     /// Commands matching the composer while it holds a bare `/prefix`, in menu order.
     fn command_menu(&self) -> Vec<Command> {
@@ -304,12 +328,13 @@ impl App {
             }
         }
     }
-    /// Last lines of the newest run log of a running agent.
+    /// Last lines of the newest run log of an agent working on the open job.
     fn live_tail(&self, n: usize) -> Option<(String, Vec<String>)> {
+        let working = self.working.get(&self.job()?.id)?;
         let a = self
             .agents
             .iter()
-            .find(|a| a.status == crate::store::AgentStatus::Running)?;
+            .find(|a| a.status == crate::store::AgentStatus::Running && working.contains(&a.id))?;
         let path = self.store.latest_run_log(&a.id).ok()??;
         let s = std::fs::read_to_string(path).unwrap_or_default();
         let lines: Vec<String> = s

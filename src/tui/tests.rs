@@ -299,6 +299,73 @@ fn bell_rings_when_a_topic_starts_waiting() {
 }
 
 #[tokio::test]
+async fn composer_cursor_moves_edits_in_place_and_is_drawn() {
+    let (mut app, st, mut term) = setup("cursor");
+    let t = st.create_topic("x", "claude", 30).unwrap();
+    app.refresh().unwrap();
+    app.open(t);
+    let none = KeyModifiers::NONE;
+    let ctrl = KeyModifiers::CONTROL;
+    for c in "fix the bug".chars() {
+        app.edit(KeyCode::Char(c), none);
+    }
+    // Ctrl+Left jumps a word, Home/End go to the line edges, typing inserts at the cursor.
+    app.edit(KeyCode::Left, ctrl);
+    app.edit(KeyCode::Char('o'), none);
+    app.edit(KeyCode::Char('n'), none);
+    app.edit(KeyCode::Char('e'), none);
+    app.edit(KeyCode::Char(' '), none);
+    assert_eq!(app.text, "fix the one bug");
+    app.edit(KeyCode::Home, none);
+    app.edit(KeyCode::Delete, none);
+    assert_eq!(app.text, "ix the one bug");
+    assert_eq!(app.cursor(), 0);
+    // The cursor sits on "i": drawn inverted, with no block at the end.
+    let text = screen(&mut app, &mut term);
+    has(&text, &["> ix the one bug"]);
+    assert!(!text.contains("bug█"));
+    app.edit(KeyCode::Char('e'), ctrl);
+    has(&screen(&mut app, &mut term), &["bug█"]);
+
+    // Ctrl+A goes to the line start instead of opening questions; Ctrl+W deletes a word.
+    app.press_key(KeyCode::Char('a'), ctrl).await;
+    assert_eq!(app.cursor(), 0);
+    app.edit(KeyCode::End, none);
+    app.press_key(KeyCode::Char('w'), ctrl).await;
+    assert_eq!(app.text, "ix the one ");
+
+    // Up/Down move between lines of a multi-line message, then scroll the chat.
+    app.set_text("one\ntwo".into());
+    app.press_key(KeyCode::Up, none).await;
+    assert_eq!(app.cursor(), 3);
+    assert_eq!(app.scroll, 0);
+    app.press_key(KeyCode::Up, none).await;
+    assert_eq!(app.scroll, 1);
+
+    // Ctrl+O toggles the agent output; Esc goes back to the chat first.
+    app.clear_text();
+    app.press_key(KeyCode::Char('o'), ctrl).await;
+    assert!(app.output);
+    has(
+        &screen(&mut app, &mut term),
+        &["No agent is working right now"],
+    );
+    app.press_key(KeyCode::Esc, none).await;
+    assert!(!app.output);
+    assert_eq!(app.view, View::Job(t));
+}
+
+#[test]
+fn a_tall_composer_keeps_the_cursor_row_in_view() {
+    let (mut app, _st, _) = setup("tall");
+    app.set_text("a\nb\nc\nd\ne".into());
+    app.tail = app.text.len(); // cursor on the first line
+    let rows = app.composer_lines(40, 2);
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].to_string().contains('a'), "{rows:?}");
+}
+
+#[tokio::test]
 async fn slash_opens_a_filtered_command_menu() {
     let (mut app, st, mut term) = setup("slash");
     let t = st.create_topic("x", "claude", 30).unwrap();
@@ -309,7 +376,7 @@ async fn slash_opens_a_filtered_command_menu() {
     let text = screen(&mut app, &mut term);
     has(
         &text,
-        &["/stop", "/budget N", "/live", "/jobs", "Tab complete"],
+        &["/stop", "/budget N", "/output", "/jobs", "Tab complete"],
     );
     assert!(app.hits.iter().any(|(_, h)| *h == Hit::Command(0)));
 
@@ -324,9 +391,9 @@ async fn slash_opens_a_filtered_command_menu() {
     );
 
     // Enter runs a command without an argument.
-    app.text = "/li".into();
+    app.text = "/ou".into();
     assert!(app.key_menu(KeyCode::Enter, none).await);
-    assert!(app.live);
+    assert!(app.output);
     assert!(app.text.is_empty());
 
     // On home, /jobs opens the picker.
