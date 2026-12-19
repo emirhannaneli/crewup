@@ -2,7 +2,7 @@
 //! It reads state from SQLite and sends actions through the admin API.
 use crate::config::Project;
 use crate::server::call;
-use crate::store::{AGENTS, AgentRow, Lock, Msg, Store, Task, Topic, TopicStatus};
+use crate::store::{AGENTS, AgentRow, Lock, Msg, Store, Task, Topic, TopicStatus, Usage};
 use anyhow::Result;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
@@ -148,6 +148,8 @@ struct App {
     msgs: Vec<Msg>,
     tasks: Vec<Task>,
     locks: Vec<Lock>,
+    /// Token use and cost of the open job, per agent.
+    usage: Vec<(String, Usage)>,
     agents: Vec<AgentRow>,
     prev_status: HashMap<i64, TopicStatus>,
     flash: String,
@@ -190,6 +192,7 @@ impl App {
             msgs: vec![],
             tasks: vec![],
             locks: vec![],
+            usage: vec![],
             agents: vec![],
             prev_status: HashMap::new(),
             flash: String::new(),
@@ -287,11 +290,13 @@ impl App {
                 self.msgs = self.store.messages(id, 0)?;
                 self.tasks = self.store.tasks(id)?;
                 self.locks = self.store.locks(Some(id))?;
+                self.usage = self.store.usage_by_agent(id)?;
             }
             None => {
                 self.msgs.clear();
                 self.tasks.clear();
                 self.locks.clear();
+                self.usage.clear();
             }
         }
         self.agents = self.store.agents()?;

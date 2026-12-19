@@ -99,13 +99,36 @@ impl Provider for Agy {
             success,
             exit: e.exit,
             note,
+            usage: usage(&v),
         })
+    }
+}
+
+/// `usage` from the JSON result. `output_tokens` already includes thinking tokens; agy reports no price.
+fn usage(v: &serde_json::Value) -> crate::store::Usage {
+    let u = &v["usage"];
+    crate::store::Usage {
+        input: int(&u["input_tokens"]),
+        output: int(&u["output_tokens"]),
+        cache_read: int(&u["cache_read_tokens"]),
+        cost_usd: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_is_read_from_the_result() {
+        let v = serde_json::json!({"status": "SUCCESS", "usage": {"input_tokens": 68123,
+            "output_tokens": 5869, "thinking_tokens": 4196, "cache_read_tokens": 543299, "total_tokens": 73992}});
+        let u = usage(&v);
+        assert_eq!(
+            (u.input, u.output, u.cache_read, u.cost_usd),
+            (68123, 5869, 543299, None)
+        );
+    }
 
     #[test]
     fn denied_actions_are_counted_from_json_then_stderr() {

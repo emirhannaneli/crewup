@@ -294,3 +294,36 @@ fn migrate_adds_silent_turn_counter_to_reads() {
         .unwrap();
     assert_eq!(n, 0);
 }
+
+#[test]
+fn migrate_adds_usage_columns_to_runs() {
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE agents(id TEXT PRIMARY KEY, provider TEXT NOT NULL, reason TEXT);
+        CREATE TABLE messages(id INTEGER PRIMARY KEY, topic INTEGER, sender TEXT, recipient TEXT, body TEXT, question INTEGER);
+        CREATE TABLE runs(id INTEGER PRIMARY KEY AUTOINCREMENT, topic INTEGER NOT NULL, agent TEXT NOT NULL);
+        INSERT INTO runs(topic,agent) VALUES(1,'claude');",
+    )
+    .unwrap();
+    migrate(&c).unwrap();
+    migrate(&c).unwrap();
+    let cost: Option<f64> = c
+        .query_row("SELECT cost_usd FROM runs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cost, None);
+}
+
+#[test]
+fn usage_display_is_compact() {
+    let u = |n, cost| Usage {
+        input: n,
+        cost_usd: cost,
+        ..Default::default()
+    };
+    assert_eq!(u(950, None).to_string(), "950 tok");
+    assert_eq!(u(12_345, Some(0.5)).to_string(), "12.3k tok · $0.50");
+    assert_eq!(u(2_500_000, None).to_string(), "2.5M tok");
+    let mut t = u(1, None);
+    t.add(&u(1, Some(1.0)));
+    assert_eq!(t.cost_usd, Some(1.0), "a priced run makes the total priced");
+}

@@ -290,6 +290,47 @@ async fn installing_the_cli_lifts_the_degradation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn run_usage_is_recorded_per_agent() {
+    use crate::store::Usage;
+    let st = Arc::new(Store::memory());
+    let used = |cost| Usage {
+        input: 100,
+        output: 10,
+        cache_read: 1000,
+        cost_usd: cost,
+    };
+    let script = |id: &'static str, cost: Option<f64>| -> Arc<dyn Provider> {
+        Arc::new(Fake {
+            id,
+            delay: Duration::from_millis(5),
+            missing: false,
+            script: Arc::new(move |_| RunOutcome {
+                success: true,
+                usage: used(cost),
+                ..Default::default()
+            }),
+        })
+    };
+    let d = Dispatcher::new(
+        st.clone(),
+        Config::default(),
+        std::env::temp_dir(),
+        Permissions::Workspace,
+        vec![script("claude", Some(0.5)), script("codex", None)],
+        HashMap::new(),
+    );
+    let ct = CancellationToken::new();
+    tokio::spawn(d.clone().run_loop(ct.clone()));
+    let t = d.ask("x", None, None).unwrap();
+    st.post(t, "you", "codex", "you too").unwrap();
+    until(|| st.usage_by_agent(t).unwrap().len() == 2).await;
+    let u = st.usage_by_agent(t).unwrap();
+    assert_eq!(u[0], ("claude".to_string(), used(Some(0.5))));
+    assert_eq!(u[1], ("codex".to_string(), used(None)));
+    ct.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn silent_runs_send_topic_to_human() {
     let (d, st, ct) = setup(
         |st| vec![fake("claude", st, 5, Arc::new(|_, _, _| true))],

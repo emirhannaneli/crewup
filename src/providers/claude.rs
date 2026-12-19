@@ -100,7 +100,19 @@ impl Provider for Claude {
             success,
             exit: e.exit,
             note,
+            usage: usage(&v),
         })
+    }
+}
+
+/// `usage` and `total_cost_usd` from the `--output-format json` result.
+fn usage(v: &serde_json::Value) -> crate::store::Usage {
+    let u = &v["usage"];
+    crate::store::Usage {
+        input: int(&u["input_tokens"]) + int(&u["cache_creation_input_tokens"]),
+        output: int(&u["output_tokens"]),
+        cache_read: int(&u["cache_read_input_tokens"]),
+        cost_usd: v["total_cost_usd"].as_f64(),
     }
 }
 
@@ -122,6 +134,22 @@ mod tests {
             log: PathBuf::new(),
             cancel: CancellationToken::new(),
         }
+    }
+
+    #[test]
+    fn usage_is_read_from_the_result() {
+        let v = serde_json::json!({"total_cost_usd": 1.5, "usage": {"input_tokens": 10,
+            "cache_creation_input_tokens": 1340, "cache_read_input_tokens": 302215, "output_tokens": 710}});
+        assert_eq!(
+            usage(&v),
+            crate::store::Usage {
+                input: 1350,
+                output: 710,
+                cache_read: 302215,
+                cost_usd: Some(1.5)
+            }
+        );
+        assert!(usage(&serde_json::Value::Null).is_empty());
     }
 
     #[test]

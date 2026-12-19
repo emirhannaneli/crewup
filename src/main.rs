@@ -264,6 +264,15 @@ fn status(proj: &Project) -> Result<()> {
             "  #{} {} [{}] turns {}/{} lead {}",
             t.id, t.title, t.status, t.spent, t.budget, t.lead
         );
+        let usage = s.usage_by_agent(t.id)?;
+        if !usage.is_empty() {
+            let per: Vec<String> = usage.iter().map(|(a, u)| format!("{a} {u}")).collect();
+            println!(
+                "      usage {} ({})",
+                store::Usage::total(usage.iter().map(|(_, u)| u)),
+                per.join(", ")
+            );
+        }
         for k in s.tasks(t.id)? {
             println!(
                 "      task #{} {} [{}] {}",

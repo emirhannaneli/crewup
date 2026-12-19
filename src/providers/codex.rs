@@ -47,9 +47,11 @@ impl Provider for Codex {
         c.arg(&r.prompt);
         let e = exec(c, &r.log, r.timeout, &r.cancel).await?;
         let (mut session, mut failed) = (r.session.clone(), None);
+        let mut usage = crate::store::Usage::default();
         for v in json_lines(&e.stdout) {
             match v["type"].as_str() {
                 Some("thread.started") => session = v["thread_id"].as_str().map(str::to_string),
+                Some("turn.completed") => usage.add(&turn_usage(&v["usage"])),
                 Some("turn.failed") => {
                     failed = Some(
                         v["error"]["message"]
@@ -70,6 +72,39 @@ impl Provider for Codex {
             success: note.is_none(),
             exit: e.exit,
             note,
+            usage,
         })
+    }
+}
+
+/// `usage` of a `turn.completed` event. Codex counts cached tokens inside `input_tokens`
+/// and reasoning inside `output_tokens`; it reports no price.
+fn turn_usage(u: &serde_json::Value) -> crate::store::Usage {
+    let cached = int(&u["cached_input_tokens"]);
+    crate::store::Usage {
+        input: (int(&u["input_tokens"]) - cached).max(0),
+        output: int(&u["output_tokens"]),
+        cache_read: cached,
+        cost_usd: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_sums_completed_turns() {
+        let out = r#"{"type":"thread.started","thread_id":"t"}
+{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50}}
+{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":0,"output_tokens":20}}"#;
+        let mut u = crate::store::Usage::default();
+        for v in json_lines(out).filter(|v| v["type"] == "turn.completed") {
+            u.add(&turn_usage(&v["usage"]));
+        }
+        assert_eq!(
+            (u.input, u.output, u.cache_read, u.cost_usd),
+            (700, 70, 800, None)
+        );
     }
 }

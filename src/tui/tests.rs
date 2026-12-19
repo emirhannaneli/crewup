@@ -101,6 +101,48 @@ fn job_shows_messages_sidebar_and_composer() {
 }
 
 #[test]
+fn job_shows_token_use_and_cost() {
+    use crate::store::Usage;
+    let (mut app, st, mut term) = setup("usage");
+    let t = st.create_topic("Add 2FA", "claude", 30).unwrap();
+    st.post(t, "you", "claude", "go").unwrap();
+    for (agent, u) in [
+        (
+            "claude",
+            Usage {
+                input: 1_000,
+                output: 500,
+                cache_read: 300_000,
+                cost_usd: Some(1.25),
+            },
+        ),
+        (
+            "codex",
+            Usage {
+                input: 40_000,
+                output: 2_000,
+                cache_read: 0,
+                cost_usd: None,
+            },
+        ),
+    ] {
+        let run = st.run_start(t, agent, 0, "", 0).unwrap();
+        st.set_run_usage(run, &u).unwrap();
+    }
+    app.refresh().unwrap();
+    app.open(t);
+    let text = screen(&mut app, &mut term);
+    has(
+        &text,
+        &[
+            "turns 0/30 · 343.5k tok · $1.25",
+            "301.5k tok · $1.25",
+            "42.0k tok",
+        ],
+    );
+}
+
+#[test]
 fn working_agents_show_without_the_sidebar() {
     let (mut app, st, _) = setup("working");
     let mut term = Terminal::new(TestBackend::new(80, 30)).unwrap();

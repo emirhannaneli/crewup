@@ -72,8 +72,63 @@ CREATE TABLE IF NOT EXISTS locks(path TEXT PRIMARY KEY, topic INTEGER NOT NULL, 
 CREATE TABLE IF NOT EXISTS sessions(topic INTEGER NOT NULL, agent TEXT NOT NULL, session_id TEXT NOT NULL,
   PRIMARY KEY(topic, agent));
 CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, topic INTEGER NOT NULL, agent TEXT NOT NULL,
-  started INTEGER NOT NULL DEFAULT (unixepoch()), ended INTEGER, exit INTEGER, trigger_msg INTEGER, log TEXT, nudged_before INTEGER NOT NULL DEFAULT 0);
+  started INTEGER NOT NULL DEFAULT (unixepoch()), ended INTEGER, exit INTEGER, trigger_msg INTEGER, log TEXT, nudged_before INTEGER NOT NULL DEFAULT 0,
+  tokens_in INTEGER, tokens_out INTEGER, tokens_cache INTEGER, cost_usd REAL);
 ";
+
+/// Token use and cost reported by an agent's CLI for one or more runs.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Usage {
+    /// Prompt tokens not served from the cache (including cache writes).
+    pub input: i64,
+    pub output: i64,
+    /// Prompt tokens read from the cache.
+    pub cache_read: i64,
+    /// Only Claude reports a price; None when no run reported one.
+    pub cost_usd: Option<f64>,
+}
+/// Compact form for the UI: `305.2k tok · $1.57`, or without the price when none was reported.
+impl std::fmt::Display for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.tokens();
+        if n < 1_000 {
+            write!(f, "{n} tok")?;
+        } else if n < 1_000_000 {
+            write!(f, "{:.1}k tok", n as f64 / 1e3)?;
+        } else {
+            write!(f, "{:.1}M tok", n as f64 / 1e6)?;
+        }
+        if let Some(c) = self.cost_usd {
+            write!(f, " · ${c:.2}")?;
+        }
+        Ok(())
+    }
+}
+impl Usage {
+    /// Sum of several agents' use, e.g. for a topic total.
+    pub fn total<'a>(it: impl IntoIterator<Item = &'a Usage>) -> Usage {
+        let mut t = Usage::default();
+        for u in it {
+            t.add(u);
+        }
+        t
+    }
+    pub fn tokens(&self) -> i64 {
+        self.input + self.output + self.cache_read
+    }
+    pub fn is_empty(&self) -> bool {
+        self.tokens() == 0 && self.cost_usd.is_none()
+    }
+    pub fn add(&mut self, o: &Usage) {
+        self.input += o.input;
+        self.output += o.output;
+        self.cache_read += o.cache_read;
+        self.cost_usd = match (self.cost_usd, o.cost_usd) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+        };
+    }
+}
 
 pub struct Store(Mutex<Connection>);
 
@@ -173,6 +228,14 @@ fn migrate(c: &Connection) -> Result<()> {
         c.execute(
             "ALTER TABLE reads ADD COLUMN nomsg INTEGER NOT NULL DEFAULT 0",
             [],
+        )?;
+    }
+    if has("runs", "id")? && !has("runs", "cost_usd")? {
+        c.execute_batch(
+            "ALTER TABLE runs ADD COLUMN tokens_in INTEGER;
+            ALTER TABLE runs ADD COLUMN tokens_out INTEGER;
+            ALTER TABLE runs ADD COLUMN tokens_cache INTEGER;
+            ALTER TABLE runs ADD COLUMN cost_usd REAL;",
         )?;
     }
     if !has("messages", "question")? {

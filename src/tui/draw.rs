@@ -720,7 +720,13 @@ impl App {
             ],
             vec![
                 status,
-                dim(format!("   turns {}/{}   lead ", t.spent, t.budget)),
+                dim(format!("   turns {}/{}", t.spent, t.budget)),
+                dim(if self.usage.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", Usage::total(self.usage.iter().map(|(_, u)| u)))
+                }),
+                dim("   lead "),
                 sp(t.lead.clone(), agent_color(&t.lead)),
             ],
         );
@@ -928,6 +934,9 @@ impl App {
                 sp(" ".repeat(pad), FG),
                 sp(txt, c),
             ]));
+            if let Some((_, u)) = self.usage.iter().find(|(id, _)| *id == a.id) {
+                l.push(Line::from(dim(fit(&format!("  {u}"), w))));
+            }
             if a.status == AgentStatus::Degraded && !working.contains(&a.id) {
                 let why = a.reason.as_deref().unwrap_or("failed twice in a row");
                 l.extend(

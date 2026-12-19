@@ -49,6 +49,8 @@ pub struct RunOutcome {
     pub exit: i32,
     /// Reason for failure, such as a timeout or permission denial.
     pub note: Option<String>,
+    /// Token use and cost as reported by the CLI; empty when it reported none.
+    pub usage: crate::store::Usage,
 }
 
 #[derive(Debug, Default)]
@@ -219,6 +221,11 @@ pub fn interruption(e: &Exec) -> Option<String> {
     } else {
         None
     }
+}
+
+/// A non-negative integer field, 0 when missing.
+pub fn int(v: &serde_json::Value) -> i64 {
+    v.as_i64().unwrap_or(0).max(0)
 }
 
 pub fn json_lines(s: &str) -> impl Iterator<Item = serde_json::Value> + '_ {

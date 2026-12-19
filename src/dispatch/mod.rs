@@ -270,7 +270,12 @@ impl Dispatcher {
         out: Result<crate::providers::RunOutcome>,
     ) -> Result<()> {
         let (ok, exit, note, session) = match out {
-            Ok(o) => (o.success, o.exit, o.note, o.session),
+            Ok(o) => {
+                if !o.usage.is_empty() {
+                    self.store.set_run_usage(run, &o.usage)?;
+                }
+                (o.success, o.exit, o.note, o.session)
+            }
             Err(e) => (false, -1, Some(format!("{e:#}")), None),
         };
         // A run is the unit of work: locks the agent forgot to release must not block others until the topic closes.

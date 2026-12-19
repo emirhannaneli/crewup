@@ -29,6 +29,38 @@ impl Store {
         )?;
         Ok(n == 1)
     }
+    pub fn set_run_usage(&self, run: i64, u: &Usage) -> Result<()> {
+        self.c().execute(
+            "UPDATE runs SET tokens_in=?2, tokens_out=?3, tokens_cache=?4, cost_usd=?5 WHERE id=?1",
+            params![run, u.input, u.output, u.cache_read, u.cost_usd],
+        )?;
+        Ok(())
+    }
+    /// Token use and cost of one topic, per agent, in agent order.
+    pub fn usage_by_agent(&self, topic: i64) -> Result<Vec<(String, Usage)>> {
+        let c = self.c();
+        let mut s = c.prepare(
+            "SELECT agent, COALESCE(SUM(tokens_in),0), COALESCE(SUM(tokens_out),0),
+              COALESCE(SUM(tokens_cache),0), SUM(cost_usd)
+            FROM runs WHERE topic=?1 GROUP BY agent",
+        )?;
+        let mut rows: Vec<(String, Usage)> = s
+            .query_map([topic], |r| {
+                Ok((
+                    r.get(0)?,
+                    Usage {
+                        input: r.get(1)?,
+                        output: r.get(2)?,
+                        cache_read: r.get(3)?,
+                        cost_usd: r.get(4)?,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        rows.retain(|(_, u)| !u.is_empty());
+        rows.sort_by_key(|(a, _)| AGENTS.iter().position(|x| x == a));
+        Ok(rows)
+    }
     /// Close the run, charge one turn and update the outcome counters in a single transaction.
     /// If the run already ended (e.g. during recovery), return None without changing anything.
     pub fn finish_run(
