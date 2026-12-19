@@ -31,6 +31,15 @@ impl Store {
         Ok(s.query_map([], topic_row)?
             .collect::<std::result::Result<_, _>>()?)
     }
+    /// (first, last) message time per topic, for the job lists.
+    pub fn topic_times(&self) -> Result<std::collections::HashMap<i64, (i64, i64)>> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT topic, MIN(ts), MAX(ts) FROM messages GROUP BY topic")?;
+        Ok(
+            s.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+                .collect::<std::result::Result<_, _>>()?,
+        )
+    }
     /// The newest topic that is not finished, for `crew --resume`.
     pub fn latest_unfinished(&self) -> Result<Option<i64>> {
         Ok(self

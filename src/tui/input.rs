@@ -1,89 +1,318 @@
 //! Keyboard and mouse handling.
 use super::*;
+use crossterm::event::KeyEventKind;
 
-/// A return value of `true` keeps the process running in the background after the TUI closes.
-fn key_act(c: char) -> Option<Act> {
-    BUTTONS.iter().find(|b| b.1 == c).map(|b| b.2)
-}
+const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+const HELP: &str = "Enter send · Tab lead/to · @agent · /stop /live /resume /budget N /new · Ctrl+R jobs · Ctrl+N new job · Ctrl+S stop · Ctrl+C quit";
+
 impl App {
-    fn move_topic(&mut self, delta: isize) {
-        let n = self.topics.len() as isize;
-        if n > 0 {
-            let i = (self.sel.selected().unwrap_or(0) as isize + delta).clamp(0, n - 1);
-            self.sel.select(Some(i as usize));
-            self.scroll = 0;
-        }
+    /// Topics listed on the home screen, in drawing order.
+    fn home_ids(&self) -> Vec<i64> {
+        let waiting = self
+            .topics
+            .iter()
+            .filter(|t| t.status != TopicStatus::Done && self.needs_user(t))
+            .take(5)
+            .map(|t| t.id);
+        let running = self
+            .topics
+            .iter()
+            .filter(|t| t.status == TopicStatus::Open && !self.needs_user(t))
+            .take(5)
+            .map(|t| t.id);
+        waiting.chain(running).collect()
+    }
+    fn picked(&self) -> Option<Topic> {
+        self.picker_groups().into_iter().flatten().nth(self.pick)
     }
 
-    /// Runs a toolbar action (key or click). `Some(keep)` means quit.
-    async fn act(
+    /// Handle one key. Returns `Some(keep_running)` when the TUI should close.
+    pub(super) async fn press(
         &mut self,
         term: &mut DefaultTerminal,
         in_process: bool,
-        a: Act,
+        code: KeyCode,
+        m: KeyModifiers,
     ) -> Result<Option<bool>> {
-        match a {
-            Act::Quit => {
-                if !in_process {
-                    return Ok(Some(true));
+        self.flash.clear();
+        if m.contains(CTRL) {
+            match code {
+                KeyCode::Char('c') => {
+                    return if in_process {
+                        ask_keep(term)
+                    } else {
+                        Ok(Some(false))
+                    };
                 }
-                if let Some(keep) = ask_keep(term)? {
-                    return Ok(Some(keep));
+                KeyCode::Char('n') => {
+                    self.view = View::Home;
+                    self.text.clear();
+                    return Ok(None);
                 }
-            }
-            Act::New => self.mode = Mode::New,
-            Act::Say => {
-                if self.cur().is_some() {
-                    self.mode = Mode::Say
+                KeyCode::Char('r') => {
+                    if self.view != View::Picker {
+                        self.back = self.view;
+                        self.view = View::Picker;
+                    }
+                    self.filter.clear();
+                    self.pick = 0;
+                    return Ok(None);
                 }
-            }
-            Act::Stop => {
-                if let Some(id) = self.cur().map(|t| t.id) {
-                    self.admin("stop", json!({"topic": id})).await
+                KeyCode::Char('s') => {
+                    let id = match self.view {
+                        View::Job(id) => Some(id),
+                        View::Picker => self.picked().map(|t| t.id),
+                        View::Home => None,
+                    };
+                    if let Some(id) = id {
+                        self.admin("stop", json!({"topic": id})).await;
+                    }
+                    return Ok(None);
                 }
-            }
-            Act::Resume => {
-                if self.cur().is_some() {
-                    self.mode = Mode::Budget
+                KeyCode::Char('a') => {
+                    self.q_hidden = false;
+                    return Ok(None);
                 }
-            }
-            Act::Live => {
-                self.live_log = if self.live_log.is_some() {
-                    None
-                } else {
-                    Some(String::new())
+                KeyCode::Char('j') => {
+                    self.text.push('\n');
+                    return Ok(None);
                 }
+                _ => return Ok(None),
             }
-            Act::Help => {
-                self.flash = "click a panel or button · Tab/j/k navigate · wheel scrolls".into()
-            }
+        }
+        match self.view {
+            View::Home => self.key_home(code, m).await,
+            View::Job(id) => self.key_job(id, code, m).await,
+            View::Picker => self.key_picker(code, m).await,
         }
         Ok(None)
     }
 
-    /// Click on a panel: focus it and select the row under the cursor.
-    pub(super) fn select_at(&mut self, x: u16, y: u16) {
-        let hit = |r: Rect| r.contains(Position::new(x, y));
-        let row = |r: Rect| (y.saturating_sub(r.y + 1)) as usize;
-        if hit(self.r_topics) {
-            self.panel = Panel::Topics;
-            let i = row(self.r_topics) + self.sel.offset();
-            if y > self.r_topics.y && i < self.topics.len() {
-                self.sel.select(Some(i));
-                self.scroll = 0;
+    /// Edit the composer text. Returns true when the key was consumed.
+    fn edit(&mut self, code: KeyCode, m: KeyModifiers) -> bool {
+        match code {
+            KeyCode::Char(c) if !m.contains(CTRL) && !m.contains(KeyModifiers::ALT) => {
+                self.text.push(c);
+                true
             }
-        } else if hit(self.r_msgs) {
-            self.panel = Panel::Messages;
-            if self.cur().is_some() {
-                self.mode = Mode::Say;
+            KeyCode::Backspace => {
+                self.text.pop();
+                true
             }
-        } else if hit(self.r_crew) {
-            self.panel = Panel::Crew;
-            let i = row(self.r_crew);
-            if y > self.r_crew.y && i < AGENTS.len() {
-                self.agent_sel = i;
+            KeyCode::Enter if m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                self.text.push('\n');
+                true
+            }
+            _ => false,
+        }
+    }
+
+    async fn key_home(&mut self, code: KeyCode, m: KeyModifiers) {
+        let ids = self.home_ids();
+        match code {
+            KeyCode::Tab => self.lead = (self.lead + 1) % AGENTS.len(),
+            KeyCode::BackTab => self.budget = (self.budget + 1) % BUDGETS.len(),
+            KeyCode::Down if self.text.is_empty() && !ids.is_empty() => {
+                self.home_sel = Some(self.home_sel.map_or(0, |i| (i + 1).min(ids.len() - 1)));
+            }
+            KeyCode::Up if self.text.is_empty() => {
+                self.home_sel = self.home_sel.and_then(|i| i.checked_sub(1));
+            }
+            KeyCode::Esc => {
+                self.home_sel = None;
+                self.text.clear();
+            }
+            KeyCode::Char('?') if self.text.is_empty() => self.flash = HELP.into(),
+            KeyCode::Enter if !m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                if self.text.trim().is_empty() {
+                    if let Some(id) = self.home_sel.and_then(|i| ids.get(i).copied()) {
+                        self.open(id);
+                    }
+                } else {
+                    let body = json!({
+                        "text": self.text.trim(),
+                        "lead": AGENTS[self.lead],
+                        "budget": BUDGETS[self.budget],
+                    });
+                    if let Some(v) = self.admin("ask", body).await {
+                        self.text.clear();
+                        if let Some(id) = v["topic"].as_i64() {
+                            self.open(id);
+                        }
+                    }
+                }
+            }
+            _ => {
+                self.edit(code, m);
             }
         }
+    }
+
+    async fn key_job(&mut self, id: i64, code: KeyCode, m: KeyModifiers) {
+        let qs = self.open_questions(id).to_vec();
+        if !qs.is_empty() && !self.q_hidden {
+            return self.key_question(id, &qs, code, m).await;
+        }
+        match code {
+            KeyCode::Up => self.scroll += 1,
+            KeyCode::Down => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::PageUp => self.scroll += 10,
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
+            KeyCode::Tab => self.to = (self.to + 1) % (AGENTS.len() + 1),
+            KeyCode::Esc => {
+                if self.text.is_empty() {
+                    self.view = View::Home;
+                } else {
+                    self.text.clear();
+                }
+            }
+            KeyCode::Char('?') if self.text.is_empty() => self.flash = HELP.into(),
+            KeyCode::Enter if !m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                self.submit_job(id).await
+            }
+            _ => {
+                self.edit(code, m);
+            }
+        }
+    }
+
+    /// A message to the crew, or a slash command.
+    async fn submit_job(&mut self, id: i64) {
+        let text = self.text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(cmd) = text.strip_prefix('/') {
+            self.text.clear();
+            let (name, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
+            match name {
+                "stop" => {
+                    self.admin("stop", json!({"topic": id})).await;
+                }
+                "live" => self.live = !self.live,
+                "resume" | "budget" => {
+                    let n = arg.trim().parse::<i64>().ok();
+                    self.admin("resume", json!({"topic": id, "budget": n}))
+                        .await;
+                }
+                "new" | "home" => self.view = View::Home,
+                other => {
+                    self.flash =
+                        format!("unknown command /{other} (stop, live, resume, budget N, new)")
+                }
+            }
+            return;
+        }
+        let (to, body) = match text.strip_prefix('@').and_then(|r| r.split_once(' ')) {
+            Some((a, b)) if AGENTS.contains(&a) => (a.to_string(), b.trim().to_string()),
+            _ => (
+                if self.to == 0 {
+                    "all"
+                } else {
+                    AGENTS[self.to - 1]
+                }
+                .to_string(),
+                text.clone(),
+            ),
+        };
+        if self
+            .admin("say", json!({"topic": id, "to": to, "body": body}))
+            .await
+            .is_some()
+        {
+            self.text.clear();
+            self.scroll = 0;
+        }
+    }
+
+    async fn key_question(&mut self, id: i64, qs: &[Question], code: KeyCode, m: KeyModifiers) {
+        let tab = self.q_tab.min(qs.len() - 1);
+        let (_, opts) = Self::split_options(&qs[tab].body);
+        let typing_row = opts.len();
+        match code {
+            KeyCode::Up => self.q_pick = self.q_pick.saturating_sub(1),
+            KeyCode::Down => self.q_pick = (self.q_pick + 1).min(typing_row),
+            KeyCode::Left => self.switch_tab(tab.saturating_sub(1)),
+            KeyCode::Right => self.switch_tab((tab + 1).min(qs.len() - 1)),
+            KeyCode::Esc => {
+                if self.q_pick >= typing_row && !self.text.is_empty() {
+                    self.text.clear();
+                } else {
+                    self.q_hidden = true;
+                }
+            }
+            KeyCode::Enter => {
+                let answer = if self.q_pick < typing_row {
+                    opts[self.q_pick].clone()
+                } else {
+                    self.text.trim().to_string()
+                };
+                if answer.is_empty() {
+                    return;
+                }
+                let body = json!({"topic": id, "to": qs[tab].agent, "body": answer});
+                if self.admin("say", body).await.is_some() {
+                    self.text.clear();
+                    self.q_pick = 0;
+                    self.q_tab = tab.saturating_sub(1);
+                }
+            }
+            KeyCode::Char(c) if self.q_pick < typing_row && c.is_ascii_digit() => {
+                let n = c.to_digit(10).unwrap_or(0) as usize;
+                if (1..=typing_row).contains(&n) {
+                    self.q_pick = n - 1;
+                }
+            }
+            _ => {
+                if self.q_pick >= typing_row {
+                    self.edit(code, m);
+                }
+            }
+        }
+    }
+    fn switch_tab(&mut self, i: usize) {
+        self.q_tab = i;
+        self.q_pick = 0;
+        self.text.clear();
+    }
+
+    async fn key_picker(&mut self, code: KeyCode, m: KeyModifiers) {
+        match code {
+            KeyCode::Up => self.pick = self.pick.saturating_sub(1),
+            KeyCode::Down => self.pick += 1,
+            KeyCode::Esc => {
+                self.view = if self.back == View::Picker {
+                    View::Home
+                } else {
+                    self.back
+                };
+            }
+            KeyCode::Enter => {
+                if let Some(t) = self.picked() {
+                    self.open_from_picker(t).await;
+                }
+            }
+            KeyCode::Char(c) if !m.contains(CTRL) => {
+                self.filter.push(c);
+                self.pick = 0;
+            }
+            KeyCode::Backspace => {
+                self.filter.pop();
+                self.pick = 0;
+            }
+            _ => {}
+        }
+    }
+    /// Opening a stopped job or one out of turns also resumes it.
+    async fn open_from_picker(&mut self, t: Topic) {
+        if matches!(
+            t.status,
+            TopicStatus::Stopped | TopicStatus::BudgetExhausted
+        ) {
+            self.admin("resume", json!({"topic": t.id, "budget": null}))
+                .await;
+        }
+        self.open(t.id);
     }
 
     async fn click(
@@ -93,16 +322,60 @@ impl App {
         x: u16,
         y: u16,
     ) -> Result<Option<bool>> {
-        let hit = |r: Rect| r.contains(Position::new(x, y));
-        if let Some((_, a)) = self.buttons.iter().find(|(r, _)| hit(*r)).copied() {
-            return self.act(term, in_process, a).await;
-        }
-        if self.live_log.is_some() {
-            self.live_log = None;
+        let Some(hit) = self
+            .hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(Position::new(x, y)))
+            .map(|(_, h)| *h)
+        else {
             return Ok(None);
+        };
+        match hit {
+            Hit::Key(code, m) => return self.press(term, in_process, code, m).await,
+            Hit::Open(id) => {
+                if self.view == View::Picker
+                    && let Some(t) = self.topic(id).cloned()
+                {
+                    self.open_from_picker(t).await;
+                } else {
+                    self.open(id);
+                }
+            }
+            Hit::Tab(i) => self.switch_tab(i),
+            Hit::Option(i) => {
+                self.q_pick = i;
+                let qs = self.open_questions(self.job().map_or(0, |t| t.id)).to_vec();
+                if let (Some(q), View::Job(id)) = (qs.get(self.q_tab), self.view) {
+                    let n = Self::split_options(&q.body).1.len();
+                    if i < n {
+                        self.key_question(id, &qs, KeyCode::Enter, KeyModifiers::NONE)
+                            .await;
+                    }
+                }
+            }
         }
-        self.select_at(x, y);
         Ok(None)
+    }
+
+    fn wheel(&mut self, up: bool) {
+        match self.view {
+            View::Job(_) => {
+                self.scroll = if up {
+                    self.scroll + 3
+                } else {
+                    self.scroll.saturating_sub(3)
+                }
+            }
+            View::Picker => {
+                self.pick = if up {
+                    self.pick.saturating_sub(1)
+                } else {
+                    self.pick + 1
+                }
+            }
+            View::Home => {}
+        }
     }
 }
 
@@ -121,102 +394,31 @@ pub(super) async fn event_loop(
         if !event::poll(Duration::from_millis(150))? {
             continue;
         }
-        match event::read()? {
-            Event::Mouse(m) if matches!(app.mode, Mode::Normal) => match m.kind {
-                MouseEventKind::Down(MouseButton::Left) => {
-                    if let Some(keep) = app.click(term, in_process, m.column, m.row).await? {
-                        return Ok(keep);
-                    }
-                }
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                    let up = m.kind == MouseEventKind::ScrollUp;
-                    let over = |r: Rect| r.contains(Position::new(m.column, m.row));
-                    if over(app.r_msgs) {
-                        app.scroll = if up {
-                            app.scroll + 3
-                        } else {
-                            app.scroll.saturating_sub(3)
-                        };
-                    } else if over(app.r_topics) {
-                        app.move_topic(if up { -1 } else { 1 });
-                    }
-                }
-                _ => {}
-            },
+        let r = match event::read()? {
             Event::Key(KeyEvent {
-                code, modifiers, ..
-            }) => {
-                if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
-                    return Ok(false);
+                code,
+                modifiers,
+                kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                ..
+            }) => app.press(term, in_process, code, modifiers).await?,
+            Event::Mouse(m) => match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    app.click(term, in_process, m.column, m.row).await?
                 }
-                match app.mode {
-                    Mode::Normal => match code {
-                        KeyCode::Char(c) if key_act(c).is_some() => {
-                            if let Some(keep) =
-                                app.act(term, in_process, key_act(c).unwrap()).await?
-                            {
-                                return Ok(keep);
-                            }
-                        }
-                        KeyCode::Enter => {
-                            app.act(term, in_process, Act::Say).await?;
-                        }
-                        KeyCode::Tab => {
-                            app.panel = match app.panel {
-                                Panel::Topics => Panel::Messages,
-                                Panel::Messages => Panel::Crew,
-                                Panel::Crew => Panel::Topics,
-                            }
-                        }
-                        KeyCode::Char('j') | KeyCode::Down => match app.panel {
-                            Panel::Topics => app.move_topic(1),
-                            Panel::Messages => app.scroll = app.scroll.saturating_sub(1),
-                            Panel::Crew => {
-                                app.agent_sel = (app.agent_sel + 1).min(AGENTS.len() - 1)
-                            }
-                        },
-                        KeyCode::Char('k') | KeyCode::Up => match app.panel {
-                            Panel::Topics => app.move_topic(-1),
-                            Panel::Messages => app.scroll += 1,
-                            Panel::Crew => app.agent_sel = app.agent_sel.saturating_sub(1),
-                        },
-                        KeyCode::Esc => app.live_log = None,
-                        _ => {}
-                    },
-                    _ => match code {
-                        KeyCode::Esc => {
-                            app.mode = Mode::Normal;
-                            app.input.clear();
-                        }
-                        KeyCode::Enter => app.submit().await,
-                        KeyCode::Backspace => {
-                            app.input.pop();
-                        }
-                        KeyCode::Char(c) => app.input.push(c),
-                        _ => {}
-                    },
+                MouseEventKind::ScrollUp => {
+                    app.wheel(true);
+                    None
                 }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Some(true): keep running in the background, Some(false): shut down, None: go back.
-fn ask_keep(term: &mut DefaultTerminal) -> Result<Option<bool>> {
-    loop {
-        term.draw(|f| {
-            let a = centered(f.area(), 50, 20);
-            f.render_widget(ratatui::widgets::Clear, a);
-            f.render_widget(Paragraph::new("Keep crew running in the background?\n\ny = yes (bridge and dispatcher keep running)\nn = no (shut down)\nEsc = go back").block(Block::bordered().title("Quit")), a);
-        })?;
-        if let Event::Key(k) = event::read()? {
-            match k.code {
-                KeyCode::Char('y') => return Ok(Some(true)),
-                KeyCode::Char('n') => return Ok(Some(false)),
-                KeyCode::Esc => return Ok(None),
-                _ => {}
-            }
+                MouseEventKind::ScrollDown => {
+                    app.wheel(false);
+                    None
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(keep) = r {
+            return Ok(keep);
         }
     }
 }

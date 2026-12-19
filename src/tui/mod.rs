@@ -1,7 +1,8 @@
-//! Single-screen TUI that reads state from SQLite and sends actions through the admin API.
+//! Prompt-first TUI: a new-job screen, a job screen, a question queue and a job picker.
+//! It reads state from SQLite and sends actions through the admin API.
 use crate::config::Project;
 use crate::server::call;
-use crate::store::{AGENTS, AgentRow, AgentStatus, Lock, Msg, Store, Task, Topic, TopicStatus};
+use crate::store::{AGENTS, AgentRow, Lock, Msg, Store, Task, Topic, TopicStatus};
 use anyhow::Result;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
@@ -9,146 +10,214 @@ use crossterm::event::{
 };
 use ratatui::{
     DefaultTerminal, Frame,
-    layout::{Constraint, Direction, Layout, Position, Rect},
+    layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-#[derive(PartialEq, Clone, Copy)]
-enum Panel {
-    Topics,
-    Messages,
-    Crew,
-}
-#[derive(PartialEq, Clone, Copy)]
-enum Act {
-    New,
-    Say,
-    Stop,
-    Resume,
-    Live,
-    Quit,
-    Help,
-}
-const BUTTONS: [(&str, char, Act); 7] = [
-    ("New", 'n', Act::New),
-    ("Write", 'i', Act::Say),
-    ("Stop", 's', Act::Stop),
-    ("Resume", 'r', Act::Resume),
-    ("Live", 'l', Act::Live),
-    ("Quit", 'q', Act::Quit),
-    ("Help", '?', Act::Help),
-];
+mod draw;
+mod input;
+#[cfg(test)]
+mod tests;
 
-enum Mode {
-    Normal,
-    Say,
-    New,
-    Budget,
+use input::event_loop;
+
+const BG: Color = Color::Rgb(15, 17, 21);
+const FG: Color = Color::Rgb(215, 218, 224);
+const DIM: Color = Color::Rgb(139, 147, 161);
+const RULE: Color = Color::Rgb(42, 48, 59);
+const WHITE: Color = Color::Rgb(255, 255, 255);
+const YELLOW: Color = Color::Rgb(229, 192, 123);
+const CYAN: Color = Color::Rgb(86, 182, 194);
+const GREEN: Color = Color::Rgb(152, 195, 121);
+const RED: Color = Color::Rgb(240, 128, 138);
+const BUDGETS: [i64; 5] = [10, 20, 30, 60, 100];
+
+pub fn agent_color(a: &str) -> Color {
+    match a {
+        "claude" => YELLOW,
+        "codex" => CYAN,
+        "agy" => GREEN,
+        "you" => WHITE,
+        _ => DIM,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum View {
+    Home,
+    Job(i64),
+    Picker,
+}
+
+/// What a click on a screen region does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit {
+    Open(i64),
+    Tab(usize),
+    Option(usize),
+    Key(KeyCode, KeyModifiers),
+}
+
+/// An agent's unanswered question to the user.
+#[derive(Clone, Debug, PartialEq)]
+struct Question {
+    agent: String,
+    body: String,
+    ts: i64,
 }
 
 struct App {
     proj: Project,
     store: Store,
     yolo: bool,
-    panel: Panel,
-    mode: Mode,
-    input: String,
+    view: View,
+    /// The view Esc returns to from the picker.
+    back: View,
+    /// Composer text for new jobs and messages; the answer text while typing a question answer.
+    text: String,
+    lead: usize,
+    budget: usize,
+    /// Message recipient in a job: 0 = all, then the agents.
+    to: usize,
+    filter: String,
+    pick: usize,
+    home_sel: Option<usize>,
+    q_tab: usize,
+    q_pick: usize,
+    q_hidden: bool,
+    scroll: usize,
+    live: bool,
     topics: Vec<Topic>,
-    sel: ListState,
+    times: HashMap<i64, (i64, i64)>,
+    working: HashMap<i64, Vec<String>>,
+    questions: HashMap<i64, Vec<Question>>,
     msgs: Vec<Msg>,
     tasks: Vec<Task>,
     locks: Vec<Lock>,
     agents: Vec<AgentRow>,
-    agent_sel: usize,
-    scroll: usize,
-    live_log: Option<String>,
     prev_status: HashMap<i64, TopicStatus>,
     flash: String,
-    /// Click targets, refreshed on every draw.
-    r_topics: Rect,
-    r_msgs: Rect,
-    r_crew: Rect,
-    buttons: Vec<(Rect, Act)>,
-}
-
-pub fn agent_color(a: &str) -> Color {
-    match a {
-        "claude" => Color::Yellow,
-        "codex" => Color::Cyan,
-        "agy" => Color::Green,
-        "you" => Color::White,
-        _ => Color::DarkGray,
-    }
+    /// Click targets, rebuilt on every draw.
+    hits: Vec<(Rect, Hit)>,
 }
 
 impl App {
     fn new(proj: Project, yolo: bool) -> Result<Self> {
         let store = Store::open(&proj.db())?;
+        let lead = AGENTS.iter().position(|a| *a == proj.cfg.lead).unwrap_or(0);
+        let budget = BUDGETS
+            .iter()
+            .position(|b| *b == proj.cfg.budget)
+            .unwrap_or(2);
         let mut a = Self {
             proj,
             store,
             yolo,
-            panel: Panel::Topics,
-            mode: Mode::Normal,
-            input: String::new(),
+            view: View::Home,
+            back: View::Home,
+            text: String::new(),
+            lead,
+            budget,
+            to: 0,
+            filter: String::new(),
+            pick: 0,
+            home_sel: None,
+            q_tab: 0,
+            q_pick: 0,
+            q_hidden: false,
+            scroll: 0,
+            live: false,
             topics: vec![],
-            sel: ListState::default(),
+            times: HashMap::new(),
+            working: HashMap::new(),
+            questions: HashMap::new(),
             msgs: vec![],
             tasks: vec![],
             locks: vec![],
             agents: vec![],
-            agent_sel: 0,
-            scroll: 0,
-            live_log: None,
             prev_status: HashMap::new(),
             flash: String::new(),
-            r_topics: Rect::default(),
-            r_msgs: Rect::default(),
-            r_crew: Rect::default(),
-            buttons: vec![],
+            hits: vec![],
         };
         a.refresh()?;
         a.prev_status = a.topics.iter().map(|t| (t.id, t.status)).collect();
         Ok(a)
     }
-    /// Select a topic in the list, if it exists.
+
+    /// Open a job directly (`crew --resume`).
     fn focus(&mut self, id: i64) {
-        if let Some(i) = self.topics.iter().position(|t| t.id == id) {
-            self.sel.select(Some(i));
+        if self.topics.iter().any(|t| t.id == id) {
+            self.open(id);
             let _ = self.refresh();
         }
     }
-    fn cur(&self) -> Option<&Topic> {
-        self.sel.selected().and_then(|i| self.topics.get(i))
+    fn open(&mut self, id: i64) {
+        self.view = View::Job(id);
+        self.text.clear();
+        self.to = 0;
+        self.scroll = 0;
+        self.live = false;
+        self.q_tab = 0;
+        self.q_pick = 0;
+        self.q_hidden = false;
+    }
+    fn job(&self) -> Option<&Topic> {
+        match self.view {
+            View::Job(id) => self.topic(id),
+            _ => None,
+        }
+    }
+    fn topic(&self, id: i64) -> Option<&Topic> {
+        self.topics.iter().find(|t| t.id == id)
+    }
+    fn open_questions(&self, id: i64) -> &[Question] {
+        self.questions.get(&id).map(Vec::as_slice).unwrap_or(&[])
     }
     fn refresh(&mut self) -> Result<()> {
         self.topics = self.store.topics()?;
-        if self.sel.selected().is_none() && !self.topics.is_empty() {
-            self.sel.select(Some(0));
-        }
-        if let Some(i) = self.sel.selected()
-            && i >= self.topics.len()
+        self.times = self.store.topic_times()?;
+        self.working = self.store.active_agents()?;
+        self.questions.clear();
+        for t in self
+            .topics
+            .iter()
+            .filter(|t| t.status == TopicStatus::WaitingHuman)
         {
-            self.sel.select(self.topics.len().checked_sub(1));
+            let qs = unanswered(&self.store.messages(t.id, 0)?);
+            if !qs.is_empty() {
+                self.questions.insert(t.id, qs);
+            }
         }
-        if let Some(id) = self.cur().map(|t| t.id) {
-            self.msgs = self.store.messages(id, 0)?;
-            self.tasks = self.store.tasks(id)?;
-        } else {
-            self.msgs.clear();
-            self.tasks.clear();
+        match self.job().map(|t| t.id) {
+            Some(id) => {
+                self.msgs = self.store.messages(id, 0)?;
+                self.tasks = self.store.tasks(id)?;
+                self.locks = self.store.locks(Some(id))?;
+            }
+            None => {
+                self.msgs.clear();
+                self.tasks.clear();
+                self.locks.clear();
+            }
         }
-        self.locks = self.store.locks(None)?;
         self.agents = self.store.agents()?;
+        let nq = self.job().map_or(0, |t| self.open_questions(t.id).len());
+        self.q_tab = self.q_tab.min(nq.saturating_sub(1));
         Ok(())
     }
-    /// Ring the bell when a topic needs a decision from the user.
+    /// A topic needs the user: an open question, or it ran out of turns.
+    fn needs_user(&self, t: &Topic) -> bool {
+        t.status == TopicStatus::BudgetExhausted
+            || t.status == TopicStatus::WaitingHuman
+            || !self.open_questions(t.id).is_empty()
+    }
+    /// Ring the bell when a topic starts waiting for the user.
     fn bell(&mut self) -> bool {
         let mut ring = false;
         for t in &self.topics {
@@ -162,7 +231,7 @@ impl App {
         }
         ring
     }
-    async fn admin(&mut self, op: &str, body: serde_json::Value) {
+    async fn admin(&mut self, op: &str, body: Value) -> Option<Value> {
         let r = match self.proj.token() {
             Ok(t) => {
                 call(
@@ -175,58 +244,57 @@ impl App {
             }
             Err(e) => Err(e),
         };
-        self.flash = match r {
-            Ok(_) => String::new(),
-            Err(e) => format!("error: {e}"),
-        };
-    }
-    async fn submit(&mut self) {
-        let text = std::mem::take(&mut self.input);
-        let mode = std::mem::replace(&mut self.mode, Mode::Normal);
-        let id = self.cur().map(|t| t.id);
-        match mode {
-            Mode::New if !text.trim().is_empty() => {
-                self.admin("ask", json!({"text": text.trim()})).await
+        match r {
+            Ok(v) => {
+                self.flash.clear();
+                Some(v)
             }
-            Mode::Say if !text.trim().is_empty() => {
-                if let Some(id) = id {
-                    let (to, body) = match text.strip_prefix('@').and_then(|r| r.split_once(' ')) {
-                        Some((a, b)) if AGENTS.contains(&a) => (a.to_string(), b.to_string()),
-                        _ => ("all".to_string(), text.clone()),
-                    };
-                    self.admin("say", json!({"topic": id, "to": to, "body": body}))
-                        .await;
-                    self.scroll = 0;
-                }
+            Err(e) => {
+                self.flash = format!("error: {e}");
+                None
             }
-            Mode::Budget => {
-                if let Some(id) = id {
-                    self.admin(
-                        "resume",
-                        json!({"topic": id, "budget": text.trim().parse::<i64>().ok()}),
-                    )
-                    .await
-                }
-            }
-            _ => {}
         }
     }
-    /// Last few lines of live output from the selected agent.
-    fn log_tail(&self, h: usize) -> Vec<String> {
-        let Some(a) = self
-            .live_log
-            .as_ref()
-            .and_then(|_| AGENTS.get(self.agent_sel))
-        else {
-            return vec![];
-        };
-        let Ok(Some(p)) = self.store.latest_run_log(a) else {
-            return vec!["(no runs)".into()];
-        };
-        let s = std::fs::read_to_string(p).unwrap_or_default();
-        let lines: Vec<String> = s.lines().map(str::to_string).collect();
-        lines[lines.len().saturating_sub(h)..].to_vec()
+    /// Last lines of the newest run log of a running agent.
+    fn live_tail(&self, n: usize) -> Option<(String, Vec<String>)> {
+        let a = self
+            .agents
+            .iter()
+            .find(|a| a.status == crate::store::AgentStatus::Running)?;
+        let path = self.store.latest_run_log(&a.id).ok()??;
+        let s = std::fs::read_to_string(path).unwrap_or_default();
+        let lines: Vec<String> = s
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        Some((
+            a.id.clone(),
+            lines[lines.len().saturating_sub(n)..].to_vec(),
+        ))
     }
+}
+
+/// Questions the agents asked the user and the user has not answered yet: the newest message
+/// per agent to `human`, until a later message from the user addresses that agent (or `all`).
+fn unanswered(msgs: &[Msg]) -> Vec<Question> {
+    let mut out: Vec<Question> = vec![];
+    for m in msgs {
+        if m.sender == "you" {
+            out.retain(|q| q.agent != m.recipient && m.recipient != "all");
+        } else if m.recipient == "human"
+            && AGENTS.contains(&m.sender.as_str())
+            && !m.body.starts_with("DONE:")
+        {
+            out.retain(|q| q.agent != m.sender);
+            out.push(Question {
+                agent: m.sender.clone(),
+                body: m.body.clone(),
+                ts: m.ts,
+            });
+        }
+    }
+    out
 }
 
 fn enter() -> DefaultTerminal {
@@ -239,6 +307,33 @@ fn leave() {
     ratatui::restore();
 }
 
+/// Some(true): keep running in the background, Some(false): shut down, None: go back.
+fn ask_keep(term: &mut DefaultTerminal) -> Result<Option<bool>> {
+    loop {
+        term.draw(|f| {
+            let a = draw::centered(f.area(), 50, 20);
+            f.render_widget(Clear, a);
+            f.render_widget(
+                Paragraph::new(
+                    "Keep crew running in the background?\n\ny = yes (bridge and dispatcher keep running)\nn = no (shut down)\nEsc = go back",
+                )
+                .block(Block::bordered().title("Quit"))
+                .style(Style::new().bg(BG).fg(FG)),
+                a,
+            );
+        })?;
+        if let Event::Key(k) = event::read()? {
+            match k.code {
+                KeyCode::Char('y') => return Ok(Some(true)),
+                KeyCode::Char('n') => return Ok(Some(false)),
+                KeyCode::Esc => return Ok(None),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Returns true when the process should keep running in the background after the TUI closes.
 pub async fn run(
     proj: Project,
     yolo: bool,
@@ -265,10 +360,3 @@ pub async fn run_client(proj: Project, focus: Option<i64>) -> Result<()> {
     leave();
     r.map(|_| ())
 }
-
-mod draw;
-use draw::centered;
-use input::event_loop;
-mod input;
-#[cfg(test)]
-mod tests;

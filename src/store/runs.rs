@@ -213,6 +213,17 @@ impl Store {
             )
             .optional()?)
     }
+    /// Agents with a run in progress, by topic.
+    pub fn active_agents(&self) -> Result<std::collections::HashMap<i64, Vec<String>>> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT topic, agent FROM runs WHERE ended IS NULL ORDER BY id")?;
+        let mut out: std::collections::HashMap<i64, Vec<String>> = Default::default();
+        for r in s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (t, a) = r?;
+            out.entry(t).or_default().push(a);
+        }
+        Ok(out)
+    }
     #[cfg(test)]
     pub fn runs_active(&self, topic: Option<i64>) -> Result<Vec<(i64, String, i64)>> {
         let c = self.c();
