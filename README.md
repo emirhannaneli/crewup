@@ -9,7 +9,7 @@ crewup lets Claude Code, Codex and Antigravity sessions working on the same proj
 - **Dispatcher**: when an agent has unread messages it wakes that agent by running its CLI (`claude`, `codex`, `agy`) headlessly
   in the project directory and resuming its previous session. It enforces the topic's turn budget, a per-run timeout and a limit on
   parallel runs. An agent that fails twice in a row is marked `degraded` and is no longer nudged; the TUI shows the last error
-  under it, and `resume` clears it. Denied tool calls are reported but do not count as failures.
+  under it, and `resume` or restarting crew clears it. Denied tool calls are reported but do not count as failures.
 - **Topics (jobs)**: each request opens a topic with a lead agent. The lead splits the work into tasks; agents claim tasks, lock files
   before editing them, and post their results. Questions for you (`ask_human`) are queued in the TUI.
 - **State** lives in `.crewup/` (SQLite database, token, log), which is ignored by Git.

@@ -306,7 +306,8 @@ impl Store {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Recover from a crash by closing interrupted runs and resetting running agents to idle.
+    /// Run on start: close interrupted runs, reset running agents to idle and give degraded
+    /// agents another chance.
     pub fn recover(&self) -> Result<usize> {
         let c = self.c();
         // Treat messages from interrupted turns as undelivered so the same agent gets nudged again after a crash.
@@ -317,6 +318,13 @@ impl Store {
             [],
         )?;
         c.execute("UPDATE agents SET status='idle' WHERE status='running'", [])?;
+        // A restart usually follows a fix (an update, new permissions, a reset usage limit), so a
+        // degradation from the previous process should not outlive it. `check_installed` runs
+        // right after and degrades agents whose CLI is still missing.
+        c.execute(
+            "UPDATE agents SET status='idle', failures=0, reason=NULL WHERE status='degraded'",
+            [],
+        )?;
         Ok(n)
     }
 }

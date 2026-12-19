@@ -111,6 +111,21 @@ fn finish_run_is_atomic_and_idempotent() {
     assert_eq!(s.topic(t).unwrap().unwrap().spent, 1);
 }
 #[test]
+fn recover_lifts_degradation() {
+    let s = Store::memory();
+    s.degrade_agent("agy", "permission denied").unwrap();
+    s.recover().unwrap();
+    let a = s
+        .agents()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == "agy")
+        .unwrap();
+    assert_eq!(a.status, AgentStatus::Idle);
+    assert_eq!(a.failures, 0);
+    assert_eq!(a.reason, None);
+}
+#[test]
 fn recover_after_read_still_redelivers() {
     let s = Store::memory();
     let t = s.create_topic("x", "claude", 30).unwrap();
