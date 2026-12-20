@@ -315,6 +315,14 @@ pub fn undo(root: &Path) -> Result<()> {
 }
 
 /// Prints a checklist; returns true when everything is fine.
+/// `shell_allow` only applies with `permission = "workspace+shell"`; a customised list under
+/// `workspace` is silently ignored and the agents keep asking for approval.
+fn shell_allow_warning(cfg: &Config) -> Option<String> {
+    (cfg.permission == "workspace" && cfg.shell_allow != Config::default().shell_allow).then(|| {
+        "shell_allow is ignored while permission = \"workspace\"; set permission = \"workspace+shell\" to use it".into()
+    })
+}
+
 pub async fn doctor(proj: &Project) -> bool {
     let mut ok = true;
     let mut line = |good: bool, s: String| {
@@ -374,6 +382,9 @@ pub async fn doctor(proj: &Project) -> bool {
             .as_ref()
             .and_then(providers::codex::permission_warning)
     {
+        println!("! {w}");
+    }
+    if let Some(w) = shell_allow_warning(&proj.cfg) {
         println!("! {w}");
     }
     if !proj.cfg.mcp_servers.is_empty() {
@@ -502,5 +513,20 @@ mod tests {
         let s = std::fs::read_to_string(&f).unwrap();
         assert_eq!(s, format!("# mine\n\n{BEGIN}\n{PROTOCOL}\n{END}\n# tail\n"));
         assert!(m.blocks.is_empty() && m.created.is_empty(), "no new record");
+    }
+}
+
+#[cfg(test)]
+mod shell_allow_tests {
+    use super::*;
+
+    #[test]
+    fn warns_only_for_a_custom_list_under_workspace() {
+        let mut c = Config::default();
+        assert!(shell_allow_warning(&c).is_none());
+        c.shell_allow.push("adb".into());
+        assert!(shell_allow_warning(&c).is_some());
+        c.permission = "workspace+shell".into();
+        assert!(shell_allow_warning(&c).is_none());
     }
 }
