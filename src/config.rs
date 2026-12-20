@@ -86,6 +86,19 @@ impl Config {
         Ok(())
     }
 }
+impl Config {
+    /// The level the crew runs at. A `shell_allow` list the user wrote implies `workspace+shell`;
+    /// under plain `workspace` it would otherwise be ignored and every command would ask for approval.
+    pub fn permissions(&self) -> Result<crate::providers::Permissions, String> {
+        use crate::providers::Permissions::*;
+        match self.permission.as_str() {
+            "workspace" if self.shell_allow != Config::default().shell_allow => Ok(WorkspaceShell),
+            "workspace" => Ok(Workspace),
+            "workspace+shell" => Ok(WorkspaceShell),
+            o => Err(o.to_string()),
+        }
+    }
+}
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -220,5 +233,21 @@ mod tests {
         let s = toml::to_string_pretty(&Config::default()).unwrap();
         let c: Config = toml::from_str(&s).unwrap();
         assert_eq!(c.crew(), AGENTS);
+    }
+}
+
+#[cfg(test)]
+mod permissions_tests {
+    use super::*;
+    use crate::providers::Permissions::*;
+
+    #[test]
+    fn a_custom_shell_allow_implies_shell() {
+        let mut c = Config::default();
+        assert_eq!(c.permissions(), Ok(Workspace));
+        c.shell_allow.push("adb".into());
+        assert_eq!(c.permissions(), Ok(WorkspaceShell));
+        c.permission = "bogus".into();
+        assert!(c.permissions().is_err());
     }
 }

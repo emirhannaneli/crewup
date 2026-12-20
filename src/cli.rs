@@ -302,11 +302,9 @@ async fn up(proj: Project, headless: bool, yolo: bool, start: tui::Start) -> Res
     let perms = if yolo {
         providers::Permissions::Full
     } else {
-        match proj.cfg.permission.as_str() {
-            "workspace" => providers::Permissions::Workspace,
-            "workspace+shell" => providers::Permissions::WorkspaceShell,
-            o => bail!("crewup.toml: invalid permission '{o}' (full requires --yolo)"),
-        }
+        proj.cfg
+            .permissions()
+            .map_err(|o| anyhow::anyhow!("crewup.toml: invalid permission '{o}' (full requires --yolo)"))?
     };
     let crew = proj.cfg.crew();
     if crew.contains(&"codex")
