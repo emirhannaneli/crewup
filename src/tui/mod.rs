@@ -143,8 +143,6 @@ struct App {
     scroll: usize,
     /// The job screen shows the working agent's output instead of the chat.
     output: bool,
-    /// Mouse capture is off so the terminal can select text (Ctrl+T).
-    select: bool,
     topics: Vec<Topic>,
     times: HashMap<i64, (i64, i64)>,
     working: HashMap<i64, Vec<String>>,
@@ -191,7 +189,6 @@ impl App {
             cmd_sel: 0,
             scroll: 0,
             output: false,
-            select: false,
             topics: vec![],
             times: HashMap::new(),
             working: HashMap::new(),

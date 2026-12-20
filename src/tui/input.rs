@@ -3,7 +3,7 @@ use super::*;
 use crossterm::event::KeyEventKind;
 
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
-const HELP: &str = "Enter send · Shift+Enter newline · ←→ Home End Ctrl+A/E move · Ctrl+←→ word · Ctrl+W/U/K delete · Tab lead/to · @agent · / commands · Ctrl+O agent output · Ctrl+Q questions · Ctrl+R jobs · Ctrl+N new job · Ctrl+S stop · Ctrl+T select text · Ctrl+C quit";
+const HELP: &str = "Enter send · Shift+Enter newline · ←→ Home End Ctrl+A/E move · Ctrl+←→ word · Ctrl+W/U/K delete · Tab lead/to · @agent · / commands · Ctrl+O agent output · Ctrl+Q questions · Ctrl+R jobs · Ctrl+N new job · Ctrl+S stop · Ctrl+C quit";
 
 impl App {
     /// Topics listed on the home screen, in drawing order.
@@ -80,21 +80,6 @@ impl App {
                 }
                 KeyCode::Char('q') => {
                     self.q_hidden = false;
-                    return;
-                }
-                KeyCode::Char('t') => {
-                    self.select = !self.select;
-                    let out = &mut std::io::stdout();
-                    let _ = if self.select {
-                        crossterm::execute!(out, DisableMouseCapture)
-                    } else {
-                        crossterm::execute!(out, EnableMouseCapture)
-                    };
-                    self.flash = if self.select {
-                        "select mode: drag to select and copy; clicks and wheel are off. Ctrl+T to go back".into()
-                    } else {
-                        "select mode off".into()
-                    };
                     return;
                 }
                 // Other Ctrl keys (Ctrl+A/E/W/U/K/J, Ctrl+arrows) edit the composer.
