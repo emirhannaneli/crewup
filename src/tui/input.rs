@@ -49,6 +49,7 @@ impl App {
     /// Every key but Ctrl+C, which needs the terminal.
     pub(super) async fn press_key(&mut self, code: KeyCode, m: KeyModifiers) {
         self.flash.clear();
+        self.sel = None;
         if m.contains(CTRL) {
             match code {
                 KeyCode::Char('n') => {
@@ -468,7 +469,12 @@ pub(super) async fn event_loop(
         if app.bell() {
             print!("\x07");
         }
-        term.draw(|f| app.draw(f))?;
+        term.draw(|f| {
+            app.draw(f);
+            if let Some((a, b)) = app.sel {
+                app.sel_text = select::paint(f.buffer_mut(), a, b);
+            }
+        })?;
         if !event::poll(Duration::from_millis(150))? {
             continue;
         }
@@ -480,7 +486,26 @@ pub(super) async fn event_loop(
                 ..
             }) => app.press(term, in_process, code, modifiers).await?,
             Event::Mouse(m) => match m.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    if let Some(from) = app.drag_from {
+                        app.sel = Some((from, (m.column, m.row)));
+                    }
+                    None
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    if app.sel.is_some() && !app.sel_text.is_empty() {
+                        let _ = std::io::Write::write_all(
+                            &mut std::io::stdout(),
+                            select::osc52(&app.sel_text).as_bytes(),
+                        );
+                        app.flash = "copied".into();
+                    }
+                    app.drag_from = None;
+                    None
+                }
                 MouseEventKind::Down(MouseButton::Left) => {
+                    app.sel = None;
+                    app.drag_from = Some((m.column, m.row));
                     app.click(term, in_process, m.column, m.row).await?
                 }
                 MouseEventKind::ScrollUp => {

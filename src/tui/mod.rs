@@ -24,6 +24,7 @@ mod draw;
 mod editor;
 mod input;
 mod markdown;
+mod select;
 #[cfg(test)]
 mod tests;
 
@@ -157,6 +158,10 @@ struct App {
     flash: String,
     /// Click targets, rebuilt on every draw.
     hits: Vec<(Rect, Hit)>,
+    /// Mouse drag: where it started, and the selection so far with its text.
+    drag_from: Option<(u16, u16)>,
+    sel: Option<((u16, u16), (u16, u16))>,
+    sel_text: String,
 }
 
 impl App {
@@ -201,6 +206,9 @@ impl App {
             prev_status: HashMap::new(),
             flash: String::new(),
             hits: vec![],
+            drag_from: None,
+            sel: None,
+            sel_text: String::new(),
         };
         a.refresh()?;
         a.prev_status = a.topics.iter().map(|t| (t.id, t.status)).collect();
