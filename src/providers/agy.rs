@@ -49,7 +49,7 @@ impl Provider for Agy {
         c.current_dir(&r.project)
             .arg("-p")
             .arg(&r.prompt)
-            .args(["--output-format", "json", "--model", &model])
+            .args(["--output-format", "stream-json", "--model", &model])
             .arg("--print-timeout")
             .arg(format!("{}s", r.timeout.as_secs()));
         if let Some(s) = &r.session {
@@ -81,7 +81,11 @@ impl Provider for Agy {
             .arg(serde_json::json!({"permissions": {"allow": allow}}).to_string());
         // Phase 0 confirmed that redirecting stdin to /dev/null prevents hangs without a PTY.
         let e = exec(c, &r.log, r.timeout + Duration::from_secs(10), &r.cancel).await?;
-        let v: serde_json::Value = serde_json::from_str(e.stdout.trim()).unwrap_or_default();
+        // stream-json fills the log during the run; the last `result` event holds what `json` printed.
+        let v = json_lines(&e.stdout)
+            .filter(|v| v["event"] == "result")
+            .last()
+            .map_or(serde_json::Value::Null, |v| v["result"].clone());
         let ok_status = v["status"].as_str() == Some("SUCCESS");
         let mut note = interruption(&e);
         if note.is_none() && (e.exit != 0 || !ok_status) {

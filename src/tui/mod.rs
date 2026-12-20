@@ -380,6 +380,12 @@ fn readable(l: &str) -> Option<String> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else {
         return Some(l.to_string());
     };
+    // agy's stream-json: show tool calls as they start; text arrives in tiny deltas, so skip it.
+    if let Some(ev) = v["event"].as_str() {
+        let u = &v["step_update"];
+        return (ev == "step_update" && u["step_type"] == "tool" && u["state"] == "ACTIVE")
+            .then(|| format!("→ {}", u["tool_name"].as_str().unwrap_or("tool")));
+    }
     match v["type"].as_str() {
         Some("assistant") => {
             let parts: Vec<String> = v["message"]["content"]
@@ -491,6 +497,9 @@ mod readable_tests {
         let a = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"},{"type":"tool_use","name":"Read"}]}}"#;
         assert_eq!(readable(a).as_deref(), Some("hi → Read"));
         assert_eq!(readable(r#"{"type":"system"}"#), None);
+        let t = r#"{"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE","tool_name":"read_file"}}"#;
+        assert_eq!(readable(t).as_deref(), Some("→ read_file"));
+        assert_eq!(readable(r#"{"event":"result","result":{}}"#), None);
         assert_eq!(readable("plain").as_deref(), Some("plain"));
     }
 }
