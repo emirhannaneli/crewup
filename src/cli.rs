@@ -336,7 +336,7 @@ async fn up(proj: Project, headless: bool, yolo: bool, start: tui::Start) -> Res
     let shutdown = CancellationToken::new();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", proj.cfg.port))
         .await
-        .map_err(|e| anyhow::anyhow!("could not listen on 127.0.0.1:{}: {e}", proj.cfg.port))?;
+        .map_err(|e| anyhow::anyhow!("could not listen on 127.0.0.1:{}: {e} (another project's crew may use this port; set a different `port` in crewup.toml)", proj.cfg.port))?;
     let app = server::mcp_router(st, &proj.root, &crew, &token, &shutdown).merge(
         server::admin_router(server::Admin {
             disp: disp.clone(),

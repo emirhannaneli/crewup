@@ -149,7 +149,12 @@ fn init_in(root: &Path, yes: bool, auto: bool, home: Option<PathBuf>) -> Result<
     }
     let toml = root.join("crewup.toml");
     if !toml.exists() {
-        let s = toml::to_string_pretty(&Config::default())?;
+        // Each project needs its own port, or a second project's `crew` cannot start.
+        let start = Config::default().port;
+        let port = (start..start + 100)
+            .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
+            .unwrap_or(start);
+        let s = toml::to_string_pretty(&Config { port, ..Config::default() })?;
         std::fs::write(&toml, &s)?;
         m.created.push((toml, s));
     }
