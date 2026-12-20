@@ -44,7 +44,8 @@ impl Provider for Claude {
         c.current_dir(&r.project)
             .arg("-p")
             .arg(&r.prompt)
-            .args(["--output-format", "json"])
+            // stream-json writes the log while the run is going, so Ctrl+O has something to show.
+            .args(["--output-format", "stream-json", "--verbose"])
             .arg("--mcp-config")
             .arg(&cfg);
         if r.mcp_servers.is_empty() {
@@ -75,7 +76,10 @@ impl Provider for Claude {
                 .arg(allowed_tools(&r).join(","));
         }
         let e = exec(c, &r.log, r.timeout, &r.cancel).await?;
-        let v: serde_json::Value = serde_json::from_str(e.stdout.trim()).unwrap_or_default();
+        let v = json_lines(&e.stdout)
+            .filter(|v| v["type"] == "result")
+            .last()
+            .unwrap_or_default();
         let is_err = v["is_error"].as_bool().unwrap_or(false);
         let denials = v["permission_denials"]
             .as_array()

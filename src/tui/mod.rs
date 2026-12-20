@@ -365,12 +365,36 @@ impl App {
         let lines: Vec<String> = s
             .lines()
             .filter(|l| !l.trim().is_empty())
-            .map(str::to_string)
+            .filter_map(readable)
             .collect();
         Some((
             a.id.clone(),
             lines[lines.len().saturating_sub(n)..].to_vec(),
         ))
+    }
+}
+
+/// A log line for the output view. Claude's stream-json lines become the assistant's text and tool
+/// names; system and tool-result lines are dropped. Anything else is shown as written.
+fn readable(l: &str) -> Option<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else {
+        return Some(l.to_string());
+    };
+    match v["type"].as_str() {
+        Some("assistant") => {
+            let parts: Vec<String> = v["message"]["content"]
+                .as_array()?
+                .iter()
+                .filter_map(|c| match c["type"].as_str()? {
+                    "text" => c["text"].as_str().map(|t| t.replace('\n', " ")),
+                    "tool_use" => Some(format!("→ {}", c["name"].as_str()?)),
+                    _ => None,
+                })
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
+        Some("system" | "user" | "result" | "rate_limit_event") => None,
+        _ => Some(l.to_string()),
     }
 }
 
@@ -456,4 +480,17 @@ pub async fn run_client(proj: Project, start: Start) -> Result<()> {
     let r = event_loop(&mut term, &mut app, false).await;
     leave();
     r.map(|_| ())
+}
+
+#[cfg(test)]
+mod readable_tests {
+    use super::readable;
+
+    #[test]
+    fn stream_json_lines_become_text() {
+        let a = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"},{"type":"tool_use","name":"Read"}]}}"#;
+        assert_eq!(readable(a).as_deref(), Some("hi → Read"));
+        assert_eq!(readable(r#"{"type":"system"}"#), None);
+        assert_eq!(readable("plain").as_deref(), Some("plain"));
+    }
 }
