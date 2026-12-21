@@ -8,7 +8,10 @@ fn setup(name: &str) -> (App, Store, Terminal<TestBackend>) {
     std::fs::create_dir_all(dir.join(".crewup")).unwrap();
     let proj = Project::load(&dir).unwrap();
     let st = Store::open(&proj.db()).unwrap();
-    let app = App::new(proj, false).unwrap();
+    let mut app = App::new(proj, false).unwrap();
+    // Keep the user's own skills and MCP servers out of the tests.
+    app.home = None;
+    app.rescan();
     (app, st, Terminal::new(TestBackend::new(130, 36)).unwrap())
 }
 fn screen(app: &mut App, term: &mut Terminal<TestBackend>) -> String {
@@ -451,6 +454,83 @@ async fn slash_opens_a_filtered_command_menu() {
     app.view = View::Home;
     app.text = "/src/main.rs is broken".into();
     assert!(app.command_menu().is_empty());
+}
+
+#[tokio::test]
+async fn skills_are_slash_commands() {
+    let (mut app, _st, mut term) = setup("skills");
+    let dir = app.proj.root.join(".claude/skills/review");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: review\ndescription: Review the diff\n---\n",
+    )
+    .unwrap();
+    // A skill named like a built-in command stays hidden behind it.
+    let dir = app.proj.root.join(".claude/skills/jobs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("SKILL.md"), "---\nname: jobs\n---\n").unwrap();
+    app.rescan();
+    let none = KeyModifiers::NONE;
+    app.text = "/".into();
+    has(
+        &screen(&mut app, &mut term),
+        &["/review [args]", "Review the diff", "/mcp [NAME]"],
+    );
+    assert_eq!(
+        app.command_menu()
+            .iter()
+            .filter(|c| c.name == "jobs")
+            .count(),
+        1
+    );
+    // Enter on a skill completes it so the request can be typed.
+    app.text = "/rev".into();
+    assert!(app.key_menu(KeyCode::Enter, none).await);
+    assert_eq!(app.text, "/review ");
+    assert!(app.is_command("/review fix the parser"));
+    assert!(!app.is_command("/src/main.rs is broken"));
+    let s = app.skill("review").unwrap().clone();
+    assert_eq!(
+        input::skill_prompt(&s, "fix the parser"),
+        "Use the `review` skill (.claude/skills/review/SKILL.md).\n\nfix the parser"
+    );
+    assert!(app.skill("jobs").is_none());
+}
+
+#[tokio::test]
+async fn mcp_lists_servers_and_toggles_them() {
+    let (mut app, _st, mut term) = setup("mcp");
+    let root = app.proj.root.clone();
+    std::fs::write(
+        root.join(".mcp.json"),
+        r#"{"mcpServers":{"crewup":{},"context7":{},"github":{}}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("crewup.toml"), "lead = \"claude\"\n").unwrap();
+    let none = KeyModifiers::NONE;
+    // `/mcp` opens the server list.
+    app.text = "/mcp".into();
+    assert!(app.key_menu(KeyCode::Enter, none).await);
+    assert_eq!(app.text, "/mcp ");
+    has(
+        &screen(&mut app, &mut term),
+        &["/mcp context7", "/mcp github", "off · claude"],
+    );
+    assert!(!screen(&mut app, &mut term).contains("/mcp crewup"));
+    // Enter turns the selected server on, writes crewup.toml and keeps the list open on it.
+    app.key_menu(KeyCode::Down, none).await;
+    assert!(app.key_menu(KeyCode::Enter, none).await);
+    assert_eq!(app.proj.cfg.mcp_servers, ["github"]);
+    assert_eq!(app.text, "/mcp ");
+    assert_eq!(app.cmd_sel, 1);
+    let toml = std::fs::read_to_string(root.join("crewup.toml")).unwrap();
+    assert!(toml.contains("mcp_servers = [\"github\"]"), "{toml}");
+    assert_eq!(Project::load(&root).unwrap().cfg.mcp_servers, ["github"]);
+    has(&screen(&mut app, &mut term), &["on  · claude"]);
+    // And off again.
+    assert!(app.key_menu(KeyCode::Enter, none).await);
+    assert!(app.proj.cfg.mcp_servers.is_empty());
 }
 
 #[test]

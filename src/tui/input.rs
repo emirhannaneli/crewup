@@ -30,17 +30,12 @@ impl App {
     pub(super) async fn press(
         &mut self,
         term: &mut DefaultTerminal,
-        in_process: bool,
         code: KeyCode,
         m: KeyModifiers,
     ) -> Result<Option<bool>> {
         if m.contains(CTRL) && code == KeyCode::Char('c') {
             self.flash.clear();
-            return if in_process {
-                ask_keep(term)
-            } else {
-                Ok(Some(false))
-            };
+            return ask_keep(term);
         }
         self.press_key(code, m).await;
         Ok(None)
@@ -116,12 +111,20 @@ impl App {
             KeyCode::Down => self.cmd_sel = (sel + 1).min(menu.len() - 1),
             KeyCode::Tab => self.set_text(format!("/{} ", menu[sel].name)),
             KeyCode::Enter if !m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
-                let c = menu[sel];
-                // A required argument has to be typed first; anything else runs now.
-                if c.arg.is_empty() || c.arg.starts_with('[') {
-                    self.run_command(c.name).await;
-                } else {
-                    self.set_text(format!("/{} ", c.name));
+                let c = &menu[sel];
+                match c.kind {
+                    // A skill takes the request as its argument, so it is completed for typing.
+                    Kind::Skill => self.set_text(format!("/{} ", c.name)),
+                    // Toggling a server keeps the list open on the same row.
+                    Kind::Mcp => {
+                        self.run_command(&c.name).await;
+                        self.cmd_sel = sel;
+                    }
+                    // A required argument has to be typed first; anything else runs now.
+                    Kind::Builtin if c.arg.is_empty() || c.arg.starts_with('[') => {
+                        self.run_command(&c.name).await
+                    }
+                    Kind::Builtin => self.set_text(format!("/{} ", c.name)),
                 }
             }
             KeyCode::Esc => self.clear_text(),
@@ -155,17 +158,113 @@ impl App {
                 self.admin("resume", json!({"topic": id, "budget": n}))
                     .await;
             }
-            (other, _) => {
-                let names: Vec<&str> = match self.view {
-                    View::Job(_) => JOB_COMMANDS,
-                    _ => HOME_COMMANDS,
+            ("mcp", _) if arg.trim().is_empty() => {
+                self.rescan();
+                if self.mcp_rows().is_empty() {
+                    self.flash = "no MCP servers found in the agents' settings (.mcp.json, ~/.claude.json, ~/.codex/config.toml, .agents/mcp_config.json)".into();
+                } else {
+                    self.set_text("/mcp ".into());
+                    self.flash =
+                        "Enter turns a server on or off; agents get the change from their next run"
+                            .into();
                 }
-                .iter()
-                .map(|c| c.name)
-                .collect();
+            }
+            ("mcp", _) => {
+                self.toggle_mcp(arg.trim());
+                self.set_text("/mcp ".into());
+            }
+            (name, _) if self.skill(name).is_some() => {
+                let s = self.skill(name).cloned().unwrap();
+                if !self.send(skill_prompt(&s, arg.trim())).await {
+                    self.set_text(format!("/{cmd}"));
+                }
+            }
+            (other, _) => {
+                let names: Vec<String> =
+                    self.builtins().iter().map(|c| c.name.to_string()).collect();
                 self.flash = format!("unknown command /{other} ({})", names.join(", "));
             }
         }
+    }
+
+    /// Turn an MCP server on or off in `crewup.toml`.
+    fn toggle_mcp(&mut self, name: &str) {
+        let mut list = self.proj.cfg.mcp_servers.clone();
+        let on = !list.iter().any(|s| s == name);
+        if on {
+            if !crate::config::valid_server_name(name) {
+                self.flash = format!("invalid MCP server name '{name}'");
+                return;
+            }
+            list.push(name.to_string());
+        } else {
+            list.retain(|s| s != name);
+        }
+        match crate::discover::set_mcp_servers(&self.proj.root.join("crewup.toml"), &list) {
+            Ok(()) => {
+                self.proj.cfg.mcp_servers = list;
+                self.flash = format!(
+                    "{name} {}; agents get the change from their next run",
+                    if on { "on" } else { "off" }
+                );
+            }
+            Err(e) => self.flash = format!("error: {e:#}"),
+        }
+    }
+
+    /// Send composer text: a new job on home, a message in a job (`@agent` picks the recipient).
+    /// Returns true when it was sent.
+    async fn send(&mut self, text: String) -> bool {
+        match self.view {
+            View::Home => {
+                let body = json!({
+                    "text": text,
+                    "lead": self.crew[self.lead],
+                    "budget": BUDGETS[self.budget],
+                });
+                let Some(v) = self.admin("ask", body).await else {
+                    return false;
+                };
+                self.clear_text();
+                if let Some(id) = v["topic"].as_i64() {
+                    self.open(id);
+                }
+                true
+            }
+            View::Job(id) => {
+                let (to, body) = match text.strip_prefix('@').and_then(|r| r.split_once(' ')) {
+                    Some((a, b)) if self.crew.contains(&a) => (a.to_string(), b.trim().to_string()),
+                    _ => (
+                        if self.to == 0 {
+                            "all"
+                        } else {
+                            self.crew[self.to - 1]
+                        }
+                        .to_string(),
+                        text.clone(),
+                    ),
+                };
+                let sent = self
+                    .admin("say", json!({"topic": id, "to": to, "body": body}))
+                    .await
+                    .is_some();
+                if sent {
+                    self.clear_text();
+                    self.scroll = 0;
+                }
+                sent
+            }
+            View::Picker => false,
+        }
+    }
+
+    /// Whether `text` starts with the name of a command or skill (`/name ...`).
+    pub(super) fn is_command(&self, text: &str) -> bool {
+        let Some(rest) = text.strip_prefix('/') else {
+            return false;
+        };
+        let name = rest.split_whitespace().next().unwrap_or("");
+        self.builtins().iter().any(|c| c.name == name) || self.skill(name).is_some()
     }
 
     /// Edit the composer text. Returns true when the key was consumed.
@@ -200,22 +299,16 @@ impl App {
             }
             KeyCode::Char('?') if self.text.is_empty() => self.flash = HELP.into(),
             KeyCode::Enter if !m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
-                if self.text.trim().is_empty() {
+                let text = self.text.trim().to_string();
+                if text.is_empty() {
                     if let Some(id) = self.home_sel.and_then(|i| ids.get(i).copied()) {
                         self.open(id);
                     }
+                } else if self.is_command(&text) {
+                    // Other text starting with `/`, like a path, starts a job.
+                    self.run_command(&text[1..]).await;
                 } else {
-                    let body = json!({
-                        "text": self.text.trim(),
-                        "lead": self.crew[self.lead],
-                        "budget": BUDGETS[self.budget],
-                    });
-                    if let Some(v) = self.admin("ask", body).await {
-                        self.clear_text();
-                        if let Some(id) = v["topic"].as_i64() {
-                            self.open(id);
-                        }
-                    }
+                    self.send(text).await;
                 }
             }
             _ => {
@@ -270,26 +363,8 @@ impl App {
         if let Some(cmd) = text.strip_prefix('/') {
             return self.run_command(cmd).await;
         }
-        let (to, body) = match text.strip_prefix('@').and_then(|r| r.split_once(' ')) {
-            Some((a, b)) if self.crew.contains(&a) => (a.to_string(), b.trim().to_string()),
-            _ => (
-                if self.to == 0 {
-                    "all"
-                } else {
-                    self.crew[self.to - 1]
-                }
-                .to_string(),
-                text.clone(),
-            ),
-        };
-        if self
-            .admin("say", json!({"topic": id, "to": to, "body": body}))
-            .await
-            .is_some()
-        {
-            self.clear_text();
-            self.scroll = 0;
-        }
+        debug_assert_eq!(self.view, View::Job(id));
+        self.send(text).await;
     }
 
     async fn key_question(&mut self, id: i64, qs: &[Question], code: KeyCode, m: KeyModifiers) {
@@ -390,13 +465,7 @@ impl App {
         self.open(t.id);
     }
 
-    async fn click(
-        &mut self,
-        term: &mut DefaultTerminal,
-        in_process: bool,
-        x: u16,
-        y: u16,
-    ) -> Result<Option<bool>> {
+    async fn click(&mut self, term: &mut DefaultTerminal, x: u16, y: u16) -> Result<Option<bool>> {
         let Some(hit) = self
             .hits
             .iter()
@@ -407,7 +476,7 @@ impl App {
             return Ok(None);
         };
         match hit {
-            Hit::Key(code, m) => return self.press(term, in_process, code, m).await,
+            Hit::Key(code, m) => return self.press(term, code, m).await,
             Hit::Open(id) => {
                 if self.view == View::Picker
                     && let Some(t) = self.topic(id).cloned()
@@ -458,12 +527,18 @@ impl App {
     }
 }
 
-/// Returns true when the process should keep running in the background after the TUI closes.
-pub(super) async fn event_loop(
-    term: &mut DefaultTerminal,
-    app: &mut App,
-    in_process: bool,
-) -> Result<bool> {
+/// The message `/skill args` sends: the agents are headless, so they get the skill by name and file.
+pub(super) fn skill_prompt(s: &Skill, args: &str) -> String {
+    let head = format!("Use the `{}` skill ({}).", s.name, s.path.display());
+    if args.is_empty() {
+        head
+    } else {
+        format!("{head}\n\n{args}")
+    }
+}
+
+/// Returns true when crew should keep running in the background after the TUI closes.
+pub(super) async fn event_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<bool> {
     loop {
         app.refresh()?;
         if app.bell() {
@@ -484,7 +559,7 @@ pub(super) async fn event_loop(
                 modifiers,
                 kind: KeyEventKind::Press | KeyEventKind::Repeat,
                 ..
-            }) => app.press(term, in_process, code, modifiers).await?,
+            }) => app.press(term, code, modifiers).await?,
             Event::Mouse(m) => match m.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
                     if let Some(from) = app.drag_from {
@@ -506,7 +581,7 @@ pub(super) async fn event_loop(
                 MouseEventKind::Down(MouseButton::Left) => {
                     app.sel = None;
                     app.drag_from = Some((m.column, m.row));
-                    app.click(term, in_process, m.column, m.row).await?
+                    app.click(term, m.column, m.row).await?
                 }
                 MouseEventKind::ScrollUp => {
                     app.wheel(true);

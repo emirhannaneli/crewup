@@ -148,18 +148,85 @@ async fn run(cli: Cli) -> Result<()> {
 async fn interactive(resume: Option<Option<i64>>, cont: bool) -> Result<()> {
     let proj = auto_init().await?;
     let start = start_screen(&proj, resume, cont)?;
-    let topic = match start {
-        tui::Start::Job(t) => Some(t),
-        _ => None,
-    };
-    if server::is_up(proj.cfg.port, &proj.token()?).await {
-        if let Some(t) = topic {
-            admin(&proj, "POST", "resume", json!({"topic": t, "budget": null})).await?;
-        }
-        tui::run_client(proj, start).await
-    } else {
-        up(proj, false, false, start).await
+    open(proj, false, start).await
+}
+
+/// Open the TUI, first starting crew in the background when it is not running. The TUI is only a
+/// client, so quitting it with "keep running" really leaves the terminal free.
+async fn open(proj: Project, yolo: bool, start: tui::Start) -> Result<()> {
+    let running = server::is_up(proj.cfg.port, &proj.token()?).await;
+    if !running {
+        start_background(&proj, yolo).await?;
     }
+    if let tui::Start::Job(t) = start {
+        admin(&proj, "POST", "resume", json!({"topic": t, "budget": null})).await?;
+    }
+    // A crew that was already running keeps its own permissions; `--yolo` only applies when starting one.
+    if running && yolo {
+        eprintln!(
+            "crew is already running; --yolo applies only when it starts. Run `crew down` first."
+        );
+    }
+    if tui::run(proj, yolo && !running, start).await? {
+        println!("crew is still running in the background. Run `crew down` to stop it.");
+    }
+    Ok(())
+}
+
+/// Permissions for a crew run, checked before it starts so errors reach the user's terminal.
+fn permissions(proj: &Project, yolo: bool) -> Result<providers::Permissions> {
+    if yolo {
+        return Ok(providers::Permissions::Full);
+    }
+    proj.cfg.permissions().map_err(|o| {
+        anyhow::anyhow!("crewup.toml: invalid permission '{o}' (full requires --yolo)")
+    })
+}
+
+/// Start `crewup up --headless` as a detached process (its own session, so closing the terminal
+/// leaves it running) and wait until it answers. Its output goes to `.crewup/background.log`.
+async fn start_background(proj: &Project, yolo: bool) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let perms = permissions(proj, yolo)?;
+    if proj.cfg.crew().contains(&"codex")
+        && let Some(w) = providers::codex::permission_warning(&perms)
+    {
+        eprintln!("Warning: {w}");
+    }
+    let log = proj.dir().join("background.log");
+    let out = std::fs::File::create(&log)?;
+    let mut c = std::process::Command::new(std::env::current_exe()?);
+    c.current_dir(&proj.root)
+        .args(["up", "--headless"])
+        .stdin(std::process::Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out);
+    if yolo {
+        c.arg("--yolo");
+    }
+    // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = c.spawn()?;
+    let token = proj.token()?;
+    for _ in 0..100 {
+        if server::is_up(proj.cfg.port, &token).await {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            let msg = std::fs::read_to_string(&log).unwrap_or_default();
+            bail!("crew could not start ({status}): {}", msg.trim());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    bail!(
+        "crew did not start within 10 s; see {} or run `crew up --headless`",
+        log.display()
+    )
 }
 
 async fn with_project(c: Cmd) -> Result<()> {
@@ -170,7 +237,11 @@ async fn with_project(c: Cmd) -> Result<()> {
                 bail!("doctor found problems");
             }
         }
-        Cmd::Up { headless, yolo } => up(proj, headless, yolo, tui::Start::Home).await?,
+        Cmd::Up {
+            headless: true,
+            yolo,
+        } => serve(proj, yolo).await?,
+        Cmd::Up { yolo, .. } => open(proj, yolo, tui::Start::Home).await?,
         Cmd::Ask { text, lead, budget } => {
             let r = admin(
                 &proj,
@@ -289,7 +360,8 @@ fn status(proj: &Project) -> Result<()> {
     Ok(())
 }
 
-async fn up(proj: Project, headless: bool, yolo: bool, start: tui::Start) -> Result<()> {
+/// Run the bridge and dispatcher in this process until Ctrl-C or `crew down`.
+async fn serve(proj: Project, yolo: bool) -> Result<()> {
     let token = proj.token()?;
     if server::is_up(proj.cfg.port, &token).await {
         bail!("crew is already running on port {}", proj.cfg.port);
@@ -299,13 +371,7 @@ async fn up(proj: Project, headless: bool, yolo: bool, start: tui::Start) -> Res
         .with_writer(file)
         .with_ansi(false)
         .init();
-    let perms = if yolo {
-        providers::Permissions::Full
-    } else {
-        proj.cfg
-            .permissions()
-            .map_err(|o| anyhow::anyhow!("crewup.toml: invalid permission '{o}' (full requires --yolo)"))?
-    };
+    let perms = permissions(&proj, yolo)?;
     let crew = proj.cfg.crew();
     if crew.contains(&"codex")
         && let Some(w) = providers::codex::permission_warning(&perms)
@@ -328,9 +394,6 @@ async fn up(proj: Project, headless: bool, yolo: bool, start: tui::Start) -> Res
             .collect(),
         urls,
     );
-    if let tui::Start::Job(t) = start {
-        disp.resume_topic(t, None)?;
-    }
     let shutdown = CancellationToken::new();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", proj.cfg.port))
         .await
@@ -349,25 +412,11 @@ async fn up(proj: Project, headless: bool, yolo: bool, start: tui::Start) -> Res
             .await;
     });
     let lp = tokio::spawn(disp.clone().run_loop(shutdown.clone()));
-    if headless {
-        println!(
-            "crew is running (port {}, permissions: {:?}). Press Ctrl-C or run `crew down` to stop it.",
-            proj.cfg.port, perms
-        );
-        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = shutdown.cancelled() => {} }
-    } else {
-        if tui::run(
-            proj,
-            perms == providers::Permissions::Full,
-            start,
-            shutdown.clone(),
-        )
-        .await?
-        {
-            println!("crew is still running in the background. Run `crew down` to stop it.");
-            shutdown.cancelled().await;
-        }
-    }
+    println!(
+        "crew is running (port {}, permissions: {:?}). Press Ctrl-C or run `crew down` to stop it.",
+        proj.cfg.port, perms
+    );
+    tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = shutdown.cancelled() => {} }
     shutdown.cancel();
     let _ = lp.await;
     Ok(())

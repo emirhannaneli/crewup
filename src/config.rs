@@ -4,6 +4,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// An `mcp_servers` entry: a server name other than the bridge, in an alphabet that is safe in CLI
+/// flags and permission rules.
+pub fn valid_server_name(s: &str) -> bool {
+    !s.is_empty()
+        && s != "crewup"
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
@@ -72,12 +81,7 @@ impl Config {
         }
         // Server names end up in CLI flags and permission rules, so keep them to a safe alphabet.
         for s in &self.mcp_servers {
-            if s.is_empty()
-                || s == "crewup"
-                || !s
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
+            if !valid_server_name(s) {
                 anyhow::bail!(
                     "invalid mcp_servers entry '{s}': use the server's name (letters, digits, '-', '_'), not 'crewup'"
                 );

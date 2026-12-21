@@ -46,12 +46,12 @@ Type a request on the home screen and press Enter; the lead agent picks it up.
 
 | Command | Description |
 | --- | --- |
-| `crew` | Open the TUI (initializes the project and starts the bridge if needed) |
+| `crew` | Open the TUI (initializes the project and starts the bridge and dispatcher in the background if needed) |
 | `crew --resume [TOPIC]` / `-r` | Resume a topic with a fresh turn budget; without `TOPIC`, open the job picker |
 | `crew --continue` / `-c` | Resume the newest unfinished topic |
 | `crew init [--yes] [--undo]` | Set up `.crewup/`, `crewup.toml`, MCP configs and the protocol blocks in `CLAUDE.md` / `AGENTS.md`; `--undo` reverts it |
 | `crew doctor` | Check the token, installed agent CLIs, MCP configs and protocol blocks (logins are checked by `crew probe`) |
-| `crew up [--headless] [--yolo]` | Start the bridge and dispatcher; `--headless` runs without the TUI, `--yolo` grants agents full permissions |
+| `crew up [--headless] [--yolo]` | Start the bridge and dispatcher in the background and open the TUI; `--headless` runs them in this terminal without the TUI, `--yolo` grants agents full permissions |
 | `crew ask "TEXT" [--lead AGENT] [--budget N]` | Open a new topic and wake the lead |
 | `crew say TOPIC "TEXT" [--to AGENT]` | Post to a topic as the user |
 | `crew status` | List topics, tasks, agents and locks |
@@ -70,13 +70,18 @@ Type a request on the home screen and press Enter; the lead agent picks it up.
 | Enter / Shift+Enter | Send / new line |
 | Tab | Choose the lead (home) or the recipient (job) |
 | `@agent` | Address a message to an agent |
-| `/` | Command menu: `/stop`, `/resume [N]`, `/budget N`, `/output`, `/new`, `/jobs`, `/help` |
+| `/` | Command menu: `/stop`, `/resume [N]`, `/budget N`, `/output`, `/new`, `/jobs`, `/mcp [NAME]`, `/help`, and your skills |
+| `/skill [request]` | Ask the crew to use a skill (on home it starts a job, in a job it messages the recipient) |
+| `/mcp` | List the MCP servers found in the agents' settings; Enter turns one on or off |
 | Ctrl+O | Show what the working agent is doing |
 | Ctrl+Q | Answer the agents' questions |
 | Ctrl+R | Job picker |
 | Ctrl+N | New job |
 | Ctrl+S | Stop the job |
-| Ctrl+C | Quit; you choose whether the bridge and dispatcher keep running in the background (stop them later with `crew down`) |
+| Ctrl+C | Quit; `y` leaves crew running in the background and frees the terminal (reopen with `crew`, stop with `crew down`), `n` stops it |
+
+The TUI is a client: `crew` starts the bridge and dispatcher as a separate background process (output in
+`.crewup/background.log`), so agents keep working after you close the TUI or the terminal.
 
 The composer supports the usual editing keys: ←/→, Home/End, Ctrl+A/E, Ctrl+←/→ (word), Ctrl+W/U/K (delete).
 
@@ -122,6 +127,13 @@ the server as it is configured in each agent's own settings (Claude: `claude mcp
 - Claude loads your MCP servers (no `--strict-mcp-config`) and allows `mcp__<name>`.
 - Codex pre-approves the server with `mcp_servers.<name>.default_tools_approval_mode="approve"`.
 - Antigravity allows `mcp(<name>/*)`.
+
+In the TUI, skills from `.claude/skills/`, `.agents/skills/`, `~/.claude/skills/`, `~/.agents/skills/` and
+`~/.codex/skills/` appear in the `/` menu. `/name request` sends the agents "Use the `name` skill (path)" with your request,
+since headless agents cannot run slash commands themselves. `/mcp` lists the servers found in `.mcp.json`,
+`~/.claude.json` (user and local scope), `~/.codex/config.toml`, `.agents/mcp_config.json` and
+`~/.gemini/antigravity/mcp_config.json`, with the agents that define each. Enter on a server adds it to or removes it from
+`mcp_servers` in `crewup.toml`; the dispatcher reads the list again for every run, so no restart is needed.
 
 Listed servers can act in external systems (e.g. open issues or send messages), so list only the ones you trust agents
 with. Set `user_settings = true` to load Claude's user settings and plugins; it is off by default because user hooks and

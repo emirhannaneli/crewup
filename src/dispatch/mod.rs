@@ -296,7 +296,12 @@ impl Dispatcher {
                 timeout: Duration::from_secs(me.cfg.run_timeout_min * 60),
                 permissions: me.perms.clone(),
                 shell_allow: me.cfg.shell_allow.clone(),
-                mcp_servers: me.cfg.mcp_servers.clone(),
+                // Re-read, so servers turned on or off with `/mcp` apply from the next run on.
+                mcp_servers: Some(&me.project)
+                    .filter(|p| p.join("crewup.toml").exists())
+                    .and_then(|p| crate::config::Project::load(p).ok())
+                    .map(|p| p.cfg.mcp_servers)
+                    .unwrap_or_else(|| me.cfg.mcp_servers.clone()),
                 user_settings: me.cfg.user_settings,
                 model: me.cfg.models.get(&agent).cloned(),
                 mcp_url: me.mcp_urls.get(&agent).cloned().unwrap_or_default(),

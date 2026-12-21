@@ -9,6 +9,8 @@ mod job;
 mod picker;
 mod questions;
 
+/// Rows of the `/` menu shown at once.
+const MENU_ROWS: usize = 10;
 const KEY_FG: Color = Color::Rgb(230, 233, 239);
 pub(super) const SELECT_BG: Color = Color::Rgb(230, 233, 239);
 const DASH: Color = Color::Rgb(58, 65, 80);
@@ -478,7 +480,11 @@ impl App {
             return;
         }
         let sel = self.cmd_sel.min(menu.len() - 1);
-        let h = menu.len() as u16 + 2;
+        // Many skills make a long list; show a window of it that follows the selection.
+        let rows = menu.len().min(MENU_ROWS);
+        let first = (sel + 1).saturating_sub(rows);
+        let menu = &menu[first..first + rows];
+        let h = rows as u16 + 2;
         let y = if composer.y >= area.y + h {
             composer.y - h
         } else {
@@ -487,9 +493,10 @@ impl App {
         let r = Rect::new(composer.x, y, composer.width, h.min(area.bottom() - y));
         let name_w = menu
             .iter()
-            .map(|c| cols(c.name) + cols(c.arg) + 2)
+            .map(|c| cols(&c.name) + cols(c.arg) + 2)
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(r.width as usize / 2);
         let inner_w = r.width.saturating_sub(2) as usize;
         let lines: Vec<Line<'static>> = menu
             .iter()
@@ -498,11 +505,11 @@ impl App {
                 let head = format!(" /{} {}", c.name, c.arg);
                 let pad = " ".repeat((name_w + 2).saturating_sub(cols(&head)));
                 let used = cols(&head) + pad.len();
-                let help = fit(c.help, inner_w.saturating_sub(used + 1));
+                let help = fit(&c.help, inner_w.saturating_sub(used + 1));
                 let tail = " ".repeat(inner_w.saturating_sub(used + cols(&help)));
                 list_row(
                     vec![bold(head, WHITE), sp(pad, FG), dim(help), sp(tail, FG)],
-                    i == sel,
+                    first + i == sel,
                 )
             })
             .collect();
@@ -526,7 +533,7 @@ impl App {
             if row + 1 < r.bottom() {
                 self.hits.push((
                     Rect::new(r.x + 1, row, r.width.saturating_sub(2), 1),
-                    Hit::Command(i as usize),
+                    Hit::Command(first + i as usize),
                 ));
             }
         }

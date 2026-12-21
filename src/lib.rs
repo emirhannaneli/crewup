@@ -3,6 +3,7 @@
 mod bridge;
 pub mod cli;
 mod config;
+mod discover;
 mod dispatch;
 mod probe;
 mod providers;

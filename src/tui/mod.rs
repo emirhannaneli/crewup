@@ -1,6 +1,7 @@
 //! Prompt-first TUI: a new-job screen, a job screen, a question queue and a job picker.
 //! It reads state from SQLite and sends actions through the admin API.
 use crate::config::Project;
+use crate::discover::{McpServer, Skill};
 use crate::server::call;
 use crate::store::{AGENTS, AgentRow, Lock, Msg, Store, Task, Topic, TopicStatus, Usage};
 use anyhow::Result;
@@ -16,9 +17,10 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
-use tokio_util::sync::CancellationToken;
 
 mod draw;
 mod editor;
@@ -41,19 +43,35 @@ const GREEN: Color = Color::Rgb(152, 195, 121);
 const RED: Color = Color::Rgb(240, 128, 138);
 const BUDGETS: [i64; 5] = [10, 20, 30, 60, 100];
 
-/// A slash command offered by the `/` menu.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// A row of the `/` menu.
+#[derive(Clone, PartialEq, Debug)]
 struct Command {
-    name: &'static str,
-    /// Argument hint; a command with one is completed, not run, from the menu.
+    name: Cow<'static, str>,
+    /// Argument hint; a command with a required one is completed, not run, from the menu.
     arg: &'static str,
-    help: &'static str,
+    help: Cow<'static, str>,
+    kind: Kind,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Builtin,
+    /// A skill: sends the agents a message to use it.
+    Skill,
+    /// A row of `/mcp `: an MCP server to turn on or off; `name` is `mcp <server>`.
+    Mcp,
 }
 const fn cmd(name: &'static str, arg: &'static str, help: &'static str) -> Command {
-    Command { name, arg, help }
+    Command {
+        name: Cow::Borrowed(name),
+        arg,
+        help: Cow::Borrowed(help),
+        kind: Kind::Builtin,
+    }
 }
+const MCP_HELP: &str = "list MCP servers and turn them on or off";
 const HOME_COMMANDS: &[Command] = &[
     cmd("jobs", "", "open the job picker"),
+    cmd("mcp", "[NAME]", MCP_HELP),
     cmd("help", "", "show keys and commands"),
 ];
 const JOB_COMMANDS: &[Command] = &[
@@ -67,6 +85,7 @@ const JOB_COMMANDS: &[Command] = &[
     ),
     cmd("new", "", "go home to start a new job"),
     cmd("jobs", "", "open the job picker"),
+    cmd("mcp", "[NAME]", MCP_HELP),
     cmd("help", "", "show keys and commands"),
 ];
 
@@ -162,6 +181,12 @@ struct App {
     drag_from: Option<(u16, u16)>,
     sel: Option<((u16, u16), (u16, u16))>,
     sel_text: String,
+    /// Where user skills and agent settings are looked up; None in tests.
+    home: Option<PathBuf>,
+    /// Skills offered as `/name` commands.
+    skills: Vec<Skill>,
+    /// MCP servers found in the agents' settings, for `/mcp`.
+    mcp: Vec<McpServer>,
 }
 
 impl App {
@@ -209,7 +234,11 @@ impl App {
             drag_from: None,
             sel: None,
             sel_text: String::new(),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            skills: vec![],
+            mcp: vec![],
         };
+        a.rescan();
         a.refresh()?;
         a.prev_status = a.topics.iter().map(|t| (t.id, t.status)).collect();
         Ok(a)
@@ -261,23 +290,101 @@ impl App {
     fn clear_text(&mut self) {
         self.set_text(String::new());
     }
-    /// Commands matching the composer while it holds a bare `/prefix`, in menu order.
+    /// Commands matching the composer while it holds a bare `/prefix`, in menu order;
+    /// MCP servers while it holds `/mcp prefix`.
     fn command_menu(&self) -> Vec<Command> {
         let Some(prefix) = self.text.strip_prefix('/') else {
             return vec![];
         };
+        if let Some(server) = prefix.strip_prefix("mcp ") {
+            if server.contains(char::is_whitespace) || self.view == View::Picker {
+                return vec![];
+            }
+            return self
+                .mcp_rows()
+                .into_iter()
+                .filter(|c| c.name["mcp ".len()..].starts_with(server))
+                .collect();
+        }
         if prefix.contains(char::is_whitespace) {
             return vec![];
         }
-        let all = match self.view {
+        self.commands()
+            .into_iter()
+            .filter(|c| c.name.starts_with(prefix))
+            .collect()
+    }
+    fn builtins(&self) -> &'static [Command] {
+        match self.view {
             View::Home => HOME_COMMANDS,
             View::Job(_) => JOB_COMMANDS,
             View::Picker => &[],
-        };
-        all.iter()
-            .filter(|c| c.name.starts_with(prefix))
-            .copied()
+        }
+    }
+    /// The built-in commands, then the skills; a built-in name hides a skill with the same name.
+    fn commands(&self) -> Vec<Command> {
+        let builtins = self.builtins();
+        if builtins.is_empty() {
+            return vec![];
+        }
+        let skills = self
+            .skills
+            .iter()
+            .filter(|s| !builtins.iter().any(|c| c.name == s.name))
+            .map(|s| Command {
+                name: s.name.clone().into(),
+                arg: "[args]",
+                help: if s.description.is_empty() {
+                    "skill".into()
+                } else {
+                    s.description.clone().into()
+                },
+                kind: Kind::Skill,
+            });
+        builtins.iter().cloned().chain(skills).collect()
+    }
+    fn skill(&self, name: &str) -> Option<&Skill> {
+        if self.builtins().iter().any(|c| c.name == name) {
+            return None;
+        }
+        self.skills.iter().find(|s| s.name == name)
+    }
+    /// Every MCP server found in the agents' settings or listed in `crewup.toml`, with its state.
+    fn mcp_rows(&self) -> Vec<Command> {
+        let on = &self.proj.cfg.mcp_servers;
+        let mut names: Vec<&str> = self.mcp.iter().map(|s| s.name.as_str()).collect();
+        names.extend(on.iter().map(String::as_str));
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .map(|n| {
+                let state = if on.iter().any(|s| s == n) {
+                    "on "
+                } else {
+                    "off"
+                };
+                let agents = self
+                    .mcp
+                    .iter()
+                    .find(|s| s.name == n)
+                    .map_or("not found in agent settings".to_string(), |s| {
+                        s.agents.join(", ")
+                    });
+                Command {
+                    name: format!("mcp {n}").into(),
+                    arg: "",
+                    help: format!("{state} · {agents}").into(),
+                    kind: Kind::Mcp,
+                }
+            })
             .collect()
+    }
+    /// Look up skills and MCP servers again.
+    fn rescan(&mut self) {
+        let home = self.home.as_deref();
+        self.skills = crate::discover::skills(&self.proj.root, home);
+        self.mcp = crate::discover::mcp_servers(&self.proj.root, home);
     }
     fn open_questions(&self, id: i64) -> &[Question] {
         self.questions.get(&id).map(Vec::as_slice).unwrap_or(&[])
@@ -450,7 +557,7 @@ fn ask_keep(term: &mut DefaultTerminal) -> Result<Option<bool>> {
             f.render_widget(Clear, a);
             f.render_widget(
                 Paragraph::new(
-                    "Keep crew running in the background?\n\ny = yes (bridge and dispatcher keep running)\nn = no (shut down)\nEsc = go back",
+                    "Keep crew running in the background?\n\ny = yes (agents keep working; reopen with `crew`)\nn = no (stop crew and its agents)\nEsc = go back",
                 )
                 .block(Block::bordered().title("Quit"))
                 .style(Style::new().bg(BG).fg(FG)),
@@ -468,32 +575,22 @@ fn ask_keep(term: &mut DefaultTerminal) -> Result<Option<bool>> {
     }
 }
 
-/// Returns true when the process should keep running in the background after the TUI closes.
-pub async fn run(
-    proj: Project,
-    yolo: bool,
-    start: Start,
-    shutdown: CancellationToken,
-) -> Result<bool> {
+/// Open the TUI against the crew running in the background. Returns true when the user chose to
+/// keep that crew running; otherwise it has been told to shut down.
+pub async fn run(proj: Project, yolo: bool, start: Start) -> Result<bool> {
     let mut app = App::new(proj, yolo)?;
     app.start(start);
     let mut term = enter();
-    let r = event_loop(&mut term, &mut app, true).await;
+    let r = event_loop(&mut term, &mut app).await;
     leave();
     let keep = r?;
     if !keep {
-        shutdown.cancel();
+        app.admin("down", json!({})).await;
+        if !app.flash.is_empty() {
+            eprintln!("could not stop crew: {}. Run `crew down`.", app.flash);
+        }
     }
     Ok(keep)
-}
-
-pub async fn run_client(proj: Project, start: Start) -> Result<()> {
-    let mut app = App::new(proj, false)?;
-    app.start(start);
-    let mut term = enter();
-    let r = event_loop(&mut term, &mut app, false).await;
-    leave();
-    r.map(|_| ())
 }
 
 #[cfg(test)]

@@ -154,7 +154,10 @@ fn init_in(root: &Path, yes: bool, auto: bool, home: Option<PathBuf>) -> Result<
         let port = (start..start + 100)
             .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
             .unwrap_or(start);
-        let s = toml::to_string_pretty(&Config { port, ..Config::default() })?;
+        let s = toml::to_string_pretty(&Config {
+            port,
+            ..Config::default()
+        })?;
         std::fs::write(&toml, &s)?;
         m.created.push((toml, s));
     }
